@@ -22,6 +22,7 @@ pub struct UpdateInfo {
     pub version: String,
     pub release_url: String,
     pub download_url: String,
+    pub changelog: String,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,8 @@ pub enum UpdateStatus {
 #[derive(Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
     html_url: String,
     assets: Vec<GithubAsset>,
 }
@@ -140,6 +143,7 @@ fn check_latest_release() -> Result<Option<UpdateInfo>, ()> {
         version: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
         release_url: release.html_url,
         download_url: asset.browser_download_url,
+        changelog: release.body.unwrap_or_default(),
     }))
 }
 
@@ -164,6 +168,7 @@ fn download_and_prepare(info: &UpdateInfo) -> Result<(), ()> {
     let script = temp_dir.join(format!("GahYar-updater-{}.ps1", std::process::id()));
     fs::write(&source, bytes).map_err(|_| ())?;
     fs::write(&script, updater_script()).map_err(|_| ())?;
+    crate::notifications::prepare_update(&info.version, &info.changelog).map_err(|_| ())?;
     launch_updater(&script, &source, &current_exe)
 }
 
@@ -226,7 +231,7 @@ fn version_tuple(value: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-fn is_newer(remote: &str, current: &str) -> bool {
+pub(crate) fn is_newer(remote: &str, current: &str) -> bool {
     matches!((version_tuple(remote), version_tuple(current)), (Some(remote), Some(current)) if remote > current)
 }
 
@@ -326,6 +331,21 @@ fn wide(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_notes_accept_missing_null_and_markdown_body() {
+        for (body, expected) in [
+            ("", None),
+            (",\"body\":null", None),
+            (",\"body\":\"# Changes\\n- Fix\"", Some("# Changes\n- Fix")),
+        ] {
+            let json = format!(
+                "{{\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/emadgh/GahYar/releases/tag/v3.0.0\",\"assets\":[]{body}}}"
+            );
+            let release: GithubRelease = serde_json::from_str(&json).unwrap();
+            assert_eq!(release.body.as_deref(), expected);
+        }
+    }
 
     #[test]
     fn compares_release_versions() {

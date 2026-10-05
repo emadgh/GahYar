@@ -3,6 +3,8 @@
 mod calendar;
 mod color_picker;
 mod events;
+mod message_window;
+mod notifications;
 mod settings;
 mod settings_panel;
 mod settings_window;
@@ -20,8 +22,7 @@ use std::sync::{Mutex, OnceLock};
 
 use calendar::{
     CalendarKind, Date, WEEKDAYS_SHORT, add_day, add_month, convert, days_in_month,
-    first_weekday_saturday, from_gregorian, month_name, month_range_text, month_range_text_fa,
-    to_gregorian,
+    first_weekday_saturday, from_gregorian, month_name, month_name_fa, to_gregorian,
 };
 use events::{CalendarEvent, EventStore};
 use settings::{Settings, Theme, set_autostart};
@@ -98,6 +99,7 @@ static MANUAL_UPDATE_REQUEST: AtomicBool = AtomicBool::new(false);
 static ABOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONFIRM_HWND: AtomicIsize = AtomicIsize::new(0);
 static CUSTOM_TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ICON_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static FONT_RESOURCE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,10 +184,26 @@ impl AppState {
         let mut local: SYSTEMTIME = unsafe { zeroed() };
         unsafe { GetLocalTime(&mut local) };
         let today = Date::new(local.wYear as i32, local.wMonth as u32, local.wDay as u32);
+        self.refresh_date(today)
+    }
+
+    fn refresh_date(&mut self, today: Date) -> bool {
         if today == self.today_gregorian {
             return false;
         }
+        let previous = self.today_main();
+        let following_today = self.year == previous.year
+            && self.month == previous.month
+            && self.selected_day == Some(previous.day);
         self.today_gregorian = today;
+        if following_today {
+            let next = self.today_main();
+            self.year = next.year;
+            self.month = next.month;
+            self.selected_day = Some(next.day);
+            self.event_scroll = 0;
+            self.hovered_cell = None;
+        }
         true
     }
 
@@ -505,14 +523,7 @@ fn main_date_heading(app: &AppState) -> String {
         "پنجشنبه",
         "جمعه",
     ];
-    let today = app.today_main();
-    let day = app.selected_day.unwrap_or_else(|| {
-        if app.year == today.year && app.month == today.month {
-            today.day
-        } else {
-            1
-        }
-    });
+    let day = heading_date(app).day;
     let weekday =
         (first_weekday_saturday(app.settings.main_calendar, app.year, app.month) + day as i32 - 1)
             .rem_euclid(7) as usize;
@@ -531,42 +542,57 @@ fn main_date_heading(app: &AppState) -> String {
     )
 }
 
+fn heading_date(app: &AppState) -> Date {
+    let today = app.today_main();
+    let day = app.selected_day.unwrap_or_else(|| {
+        if app.year == today.year && app.month == today.month {
+            today.day
+        } else {
+            1
+        }
+    });
+    Date::new(app.year, app.month, day)
+}
+
 fn secondary_ranges(app: &AppState) -> Vec<String> {
     if !app.settings.show_subtitles {
         return Vec::new();
     }
-    let mut values = Vec::new();
-    let main = app.settings.main_calendar;
-    if main != CalendarKind::Gregorian && app.settings.show_gregorian {
-        values.push(month_range_text(
-            main,
-            app.year,
-            app.month,
-            CalendarKind::Gregorian,
-        ));
-    }
-    if main != CalendarKind::Jalali && app.settings.show_jalali {
-        values.push(month_range_text_fa(
-            main,
-            app.year,
-            app.month,
-            CalendarKind::Jalali,
-            |year| persian_digits(year),
-        ));
-    }
-    if main != CalendarKind::Hijri && app.settings.show_hijri {
-        values.push(month_range_text_fa(
-            main,
-            app.year,
-            app.month,
-            CalendarKind::Hijri,
-            |year| persian_digits(year),
-        ));
-    }
-    values.truncate(2);
-    values
+    let date = heading_date(app);
+    [
+        CalendarKind::Gregorian,
+        CalendarKind::Jalali,
+        CalendarKind::Hijri,
+    ]
+    .into_iter()
+    .filter(|kind| {
+        *kind != app.settings.main_calendar
+            && match kind {
+                CalendarKind::Gregorian => app.settings.show_gregorian,
+                CalendarKind::Jalali => app.settings.show_jalali,
+                CalendarKind::Hijri => app.settings.show_hijri,
+            }
+    })
+    .map(|kind| {
+        let date = convert(date, app.settings.main_calendar, kind);
+        if kind == CalendarKind::Gregorian {
+            format!(
+                "{} {} {}",
+                date.day,
+                month_name(kind, date.month),
+                date.year
+            )
+        } else {
+            format!(
+                "{} {} {}",
+                persian_digits(date.day),
+                month_name_fa(kind, date.month),
+                persian_digits(date.year)
+            )
+        }
+    })
+    .collect()
 }
-
 fn adjacent_date(kind: CalendarKind, year: i32, month: u32, cell_index: i32) -> (Date, bool) {
     let first = first_weekday_saturday(kind, year, month);
     let current_days = days_in_month(kind, year, month) as i32;
@@ -855,7 +881,10 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                 }),
                 palette.text,
                 fonts.small,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING,
+                DT_CENTER
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | if first.is_ascii() { 0 } else { DT_RTLREADING },
             );
         }
         if let Some(second) = ranges.get(1) {
@@ -870,7 +899,10 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                 }),
                 palette.muted,
                 fonts.small,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING,
+                DT_CENTER
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | if second.is_ascii() { 0 } else { DT_RTLREADING },
             );
         }
 
@@ -1041,6 +1073,20 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                     );
                 }
 
+                if app.hovered_cell == Some(cell) {
+                    draw_round_outline(
+                        hdc,
+                        sr(RECT {
+                            left: left + 1,
+                            top: top + 1,
+                            right: left + CELL_WIDTH - 1,
+                            bottom: top + CELL_HEIGHT - 1,
+                        }),
+                        rgb(170, 170, 170),
+                        scaled(10, scale),
+                        scaled(1, scale).max(1),
+                    );
+                }
                 let primary_color = if !in_current_month {
                     palette.faint
                 } else if is_friday || official_holiday {
@@ -2079,19 +2125,9 @@ fn installation_state() -> InstallationState {
     }
 }
 
-unsafe fn show_message(hwnd: HWND, title: &str, message: &str, flags: u32) -> i32 {
-    unsafe {
-        let title = wide(title);
-        let message = wide(message);
-        MessageBoxW(
-            hwnd,
-            message.as_ptr(),
-            title.as_ptr(),
-            flags | MB_RTLREADING | MB_RIGHT,
-        )
-    }
+unsafe fn show_message(hwnd: HWND, title: &str, message: &str, _flags: u32) -> i32 {
+    unsafe { message_window::show(hwnd, title, message) }
 }
-
 unsafe fn confirm_state(hwnd: HWND) -> Option<&'static mut ConfirmDialogState> {
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ConfirmDialogState;
     unsafe { pointer.as_mut() }
@@ -2766,6 +2802,41 @@ unsafe fn refresh_tray_tooltip(hwnd: HWND) {
     }
 }
 
+// Keep a minute watchdog for clock/timezone changes, but align the final tick
+// with local midnight instead of waiting up to another minute after rollover.
+fn date_refresh_interval(local: &SYSTEMTIME) -> u32 {
+    let elapsed = ((local.wHour as u32 * 60 + local.wMinute as u32) * 60 + local.wSecond as u32)
+        * 1000
+        + local.wMilliseconds as u32;
+    (86_400_000 - elapsed + 50).min(60_000)
+}
+unsafe fn schedule_date_refresh(hwnd: HWND) {
+    let mut local: SYSTEMTIME = unsafe { zeroed() };
+    unsafe {
+        GetLocalTime(&mut local);
+        SetTimer(
+            hwnd,
+            DATE_REFRESH_TIMER_ID,
+            date_refresh_interval(&local),
+            None,
+        );
+    }
+}
+unsafe fn refresh_current_date(hwnd: HWND, force: bool) {
+    let changed = state().lock().unwrap().refresh_today();
+    if changed || force || TRAY_ICON_REFRESH_PENDING.load(Ordering::SeqCst) {
+        unsafe {
+            refresh_tray_tooltip(hwnd);
+            refresh_tray_icon(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        settings_window::repaint_all();
+    }
+    unsafe {
+        schedule_date_refresh(hwnd);
+    }
+}
+
 unsafe fn refresh_tray_icon(hwnd: HWND) {
     unsafe {
         let (icon, custom) = selected_tray_icon(&state().lock().unwrap());
@@ -2775,7 +2846,14 @@ unsafe fn refresh_tray_icon(hwnd: HWND) {
         data.uID = TRAY_ID;
         data.uFlags = NIF_ICON;
         data.hIcon = icon;
-        Shell_NotifyIconW(NIM_MODIFY, &data);
+        if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+            TRAY_ICON_REFRESH_PENDING.store(true, Ordering::SeqCst);
+            if custom {
+                DestroyIcon(icon);
+            }
+            return;
+        }
+        TRAY_ICON_REFRESH_PENDING.store(false, Ordering::SeqCst);
         let previous = CUSTOM_TRAY_ICON
             .swap(if custom { icon as isize } else { 0 }, Ordering::SeqCst)
             as HICON;
@@ -2824,6 +2902,7 @@ unsafe fn resize_main_window(hwnd: HWND, preserve_bottom: bool) {
 
 unsafe fn show_popup(hwnd: HWND) {
     unsafe {
+        refresh_current_date(hwnd, false);
         let app = state().lock().unwrap();
         let width = scaled(BASE_WIDTH, app.scale());
         let height = scaled(app.base_height(), app.scale());
@@ -2933,10 +3012,11 @@ unsafe extern "system" fn main_window_proc(
         WM_CREATE => {
             unsafe {
                 add_tray_icon(hwnd);
-                SetTimer(hwnd, DATE_REFRESH_TIMER_ID, 60_000, None);
+                schedule_date_refresh(hwnd);
                 SetTimer(hwnd, UPDATE_CHECK_TIMER_ID, UPDATE_CHECK_INTERVAL_MS, None);
                 resize_main_window(hwnd, false);
             }
+            notifications::start(hwnd);
             update::start_check(hwnd, WM_UPDATE_STATUS);
             0
         }
@@ -3021,16 +3101,32 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
+        WM_TIMER if wparam == notifications::TIMER_ID => {
+            notifications::tick(hwnd);
+            0
+        }
         WM_TIMER if wparam == DATE_REFRESH_TIMER_ID => {
-            let changed = state().lock().unwrap().refresh_today();
-            if changed {
-                unsafe {
-                    refresh_tray_tooltip(hwnd);
-                    refresh_tray_icon(hwnd);
-                    InvalidateRect(hwnd, null(), 0);
-                }
+            unsafe {
+                refresh_current_date(hwnd, false);
             }
             0
+        }
+        WM_TIMECHANGE | WM_SETTINGCHANGE => {
+            unsafe {
+                refresh_current_date(hwnd, true);
+            }
+            0
+        }
+        WM_POWERBROADCAST
+            if matches!(
+                wparam as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+            ) =>
+        {
+            unsafe {
+                refresh_current_date(hwnd, true);
+            }
+            1
         }
         WM_TIMER if wparam == UPDATE_CHECK_TIMER_ID => {
             update::start_check(hwnd, WM_UPDATE_STATUS);
@@ -3123,6 +3219,14 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
+        WM_TRAY if lparam as u32 == NIN_BALLOONUSERCLICK => {
+            notifications::open_details(hwnd);
+            0
+        }
+        WM_TRAY if matches!(lparam as u32, NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT) => {
+            notifications::dismissed(hwnd);
+            0
+        }
         WM_TRAY if color_picker::is_open() => 0,
         WM_TRAY => {
             match lparam as u32 {
@@ -3137,13 +3241,16 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         _ if msg == taskbar_created_message() => {
+            state().lock().unwrap().refresh_today();
             unsafe {
                 add_tray_icon(hwnd);
+                refresh_current_date(hwnd, true);
             }
             0
         }
         WM_DESTROY => {
             unsafe {
+                KillTimer(hwnd, notifications::TIMER_ID);
                 KillTimer(hwnd, DATE_REFRESH_TIMER_ID);
                 KillTimer(hwnd, UPDATE_CHECK_TIMER_ID);
                 remove_tray_icon(hwnd);
@@ -3566,6 +3673,100 @@ fn main() {
 
 #[cfg(test)]
 mod layout_tests {
+    #[test]
+    fn date_timer_aligns_with_midnight_and_keeps_clock_watchdog() {
+        use super::*;
+        let mut local: SYSTEMTIME = unsafe { zeroed() };
+        assert_eq!(date_refresh_interval(&local), 60_000);
+        local.wHour = 23;
+        local.wMinute = 59;
+        local.wSecond = 30;
+        assert_eq!(date_refresh_interval(&local), 30_050);
+        local.wSecond = 59;
+        local.wMilliseconds = 999;
+        assert_eq!(date_refresh_interval(&local), 51);
+    }
+
+    #[test]
+    fn day_rollover_tracks_today_without_changing_browsed_dates() {
+        use super::*;
+        for (old, next) in [
+            (Date::new(2026, 10, 5), Date::new(2026, 10, 6)),
+            (Date::new(2026, 12, 31), Date::new(2027, 1, 1)),
+            (Date::new(2026, 3, 20), Date::new(2026, 3, 21)),
+        ] {
+            for main in [
+                CalendarKind::Jalali,
+                CalendarKind::Gregorian,
+                CalendarKind::Hijri,
+            ] {
+                let primary = from_gregorian(main, old);
+                let mut app = AppState {
+                    settings: Settings {
+                        main_calendar: main,
+                        tray_day_icon: true,
+                        ..Settings::default()
+                    },
+                    events: EventStore::load(),
+                    today_gregorian: old,
+                    year: primary.year,
+                    month: primary.month,
+                    selected_day: Some(primary.day),
+                    event_scroll: 2,
+                    hovered_cell: Some(1),
+                };
+                assert!(app.refresh_date(next));
+                assert_eq!(app.today_gregorian, next);
+                assert_eq!(heading_date(&app), from_gregorian(main, next));
+                assert_eq!(app.event_scroll, 0);
+                assert!(!app.refresh_date(next));
+                app.year = 1400;
+                app.month = 1;
+                app.selected_day = Some(2);
+                assert!(app.refresh_date(old)); // Also supports moving the system clock backwards.
+                assert_eq!((app.year, app.month, app.selected_day), (1400, 1, Some(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn header_dates_follow_selected_day_in_every_main_calendar() {
+        use super::*;
+        let gregorian = Date::new(2026, 10, 5);
+        let mut app = AppState {
+            settings: Settings::default(),
+            events: EventStore::load(),
+            today_gregorian: gregorian,
+            year: 1405,
+            month: 7,
+            selected_day: Some(13),
+            event_scroll: 0,
+            hovered_cell: None,
+        };
+        for main in [
+            CalendarKind::Jalali,
+            CalendarKind::Gregorian,
+            CalendarKind::Hijri,
+        ] {
+            app.settings.main_calendar = main;
+            let primary = from_gregorian(main, gregorian);
+            app.year = primary.year;
+            app.month = primary.month;
+            app.selected_day = Some(primary.day);
+            assert_eq!(heading_date(&app), primary);
+            let lines = secondary_ranges(&app);
+            assert_eq!(lines.len(), 2);
+            if main != CalendarKind::Gregorian {
+                assert_eq!(lines[0], "5 October 2026");
+            }
+            app.selected_day = None;
+            assert_eq!(heading_date(&app), primary);
+            add_month(main, &mut app.year, &mut app.month, 1);
+            assert_eq!(heading_date(&app).day, 1);
+        }
+        app.settings.show_subtitles = false;
+        assert!(secondary_ranges(&app).is_empty());
+    }
     #[test]
     fn compact_view_has_no_calendar_grid_hit_targets() {
         use super::*;

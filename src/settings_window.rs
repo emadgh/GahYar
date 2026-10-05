@@ -41,6 +41,7 @@ pub fn dismiss_if_outside(main: HWND) {
     unsafe {
         if EXITING.load(Ordering::SeqCst)
             || color_picker::is_open()
+            || message_window::is_open()
             || CONFIRM_HWND.load(Ordering::SeqCst) != 0
             || ABOUT_HWND.load(Ordering::SeqCst) != 0
         {

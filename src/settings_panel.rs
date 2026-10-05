@@ -43,6 +43,7 @@ enum Action {
     Tooltip,
     Autostart,
     AutoUpdate,
+    NotifyToday,
     CheckUpdate,
     Install,
     Uninstall,
@@ -258,6 +259,12 @@ fn rows(app: &AppState, page: usize) -> Vec<Row> {
         })
         .collect(),
         3 => vec![
+            toggle(
+                "اعلان رویدادهای امروز",
+                "تاریخ و مناسبت‌های امروز هنگام اجرای برنامه",
+                s.notify_today,
+                Action::NotifyToday,
+            ),
             toggle(
                 "اجرا همراه ویندوز",
                 "شروع خودکار پس از ورود به ویندوز",
@@ -688,6 +695,7 @@ fn apply(hwnd: HWND, action: Action, index: usize) {
                 app.settings.autostart = next;
             }
             Action::AutoUpdate => app.settings.auto_update = !app.settings.auto_update,
+            Action::NotifyToday => app.settings.notify_today = !app.settings.notify_today,
             Action::Reset => {
                 let defaults = Settings::default();
                 if app.settings.autostart != defaults.autostart
@@ -794,10 +802,14 @@ mod preview_tests {
                 let palette =
                     Palette::from_colors(theme::ThemeColors::from_settings(&app.settings));
                 let fonts = Fonts::create(100);
-                for page in 0..5 {
+                for page in 0..6 {
                     PAGE.store(page, Ordering::SeqCst);
                     fill_rect_color(dc, rect(0, 0, WIDTH, HEIGHT), palette.surface);
-                    paint(dc, &app, &palette, &fonts, 100);
+                    if page == 5 {
+                        crate::paint_calendar(dc, &app, &palette, &fonts);
+                    } else {
+                        paint(dc, &app, &palette, &fonts, 100);
+                    }
                     GdiFlush();
                     let pixels = std::slice::from_raw_parts(
                         bits as *const u8,

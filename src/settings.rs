@@ -97,6 +97,7 @@ pub struct Settings {
     pub show_hijri: bool,
     pub show_subtitles: bool,
     pub show_events: bool,
+    pub notify_today: bool,
     pub show_tray_date: bool,
     pub auto_update: bool,
     pub tray_day_icon: bool,
@@ -121,6 +122,7 @@ impl Default for Settings {
             show_hijri: true,
             show_subtitles: true,
             show_events: true,
+            notify_today: true,
             show_tray_date: true,
             auto_update: true,
             tray_day_icon: true,
@@ -197,6 +199,7 @@ impl Settings {
                     "show_hijri" => settings.show_hijri = parse_bool(value),
                     "show_subtitles" => settings.show_subtitles = parse_bool(value),
                     "show_events" => settings.show_events = parse_bool(value),
+                    "notify_today" => settings.notify_today = parse_bool(value),
                     "show_tray_date" => settings.show_tray_date = parse_bool(value),
                     "auto_update" => settings.auto_update = parse_bool(value),
                     "tray_day_icon" => settings.tray_day_icon = parse_bool(value),
@@ -253,7 +256,7 @@ impl Settings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme={}\nprimary={}\naccent={}\nui_scale={}\nmain_calendar={}\ncalendar_rtl={}\nshow_jalali={}\nshow_gregorian={}\nshow_hijri={}\nshow_subtitles={}\nshow_events={}\nshow_tray_date={}\nauto_update={}\ntray_day_icon={}\ntray_english_digits={}\ntray_text_white={}\ntray_accent_background={}\ncompact_day={}\nautostart={}\n",
+            "theme={}\nprimary={}\naccent={}\nui_scale={}\nmain_calendar={}\ncalendar_rtl={}\nshow_jalali={}\nshow_gregorian={}\nshow_hijri={}\nshow_subtitles={}\nshow_events={}\nnotify_today={}\nshow_tray_date={}\nauto_update={}\ntray_day_icon={}\ntray_english_digits={}\ntray_text_white={}\ntray_accent_background={}\ncompact_day={}\nautostart={}\n",
             self.theme.key(),
             self.primary.map(crate::theme::hex).unwrap_or_default(),
             self.accent.map(crate::theme::hex).unwrap_or_default(),
@@ -265,6 +268,7 @@ impl Settings {
             self.show_hijri,
             self.show_subtitles,
             self.show_events,
+            self.notify_today,
             self.show_tray_date,
             self.auto_update,
             self.tray_day_icon,
@@ -413,6 +417,20 @@ mod tests {
         ] {
             let s = Settings::from_text(text);
             assert!(s.tray_text_white && s.tray_accent_background);
+        }
+    }
+
+    #[test]
+    fn notification_preference_migrates_and_round_trips() {
+        assert!(Settings::from_text("theme=light\n").notify_today);
+        for value in [false, true] {
+            let settings = Settings {
+                notify_today: value,
+                ..Settings::default()
+            };
+            let restored = Settings::from_text(&settings.to_text());
+            assert_eq!(restored.notify_today, value);
+            assert_eq!(restored.auto_update, settings.auto_update);
         }
     }
 
