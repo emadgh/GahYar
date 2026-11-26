@@ -1,15 +1,23 @@
-# گاه‌یار
+# گاه‌یار (GahYar) — تقویم فارسی ویندوز | Persian Calendar for Windows
 
 <p align="center">
-  <img src="icon/icon.png" width="180" alt="آیکن گاه‌یار">
+  <img src="icon/icon.png" width="180" alt="نشان گاه‌یار GahYar، تقویم فارسی ویندوز">
 </p>
 
-گاه‌یار یک تقویم فارسی سبک و بومی برای Windows است که با Rust و Win32 نوشته شده و از System Tray در دسترس قرار می‌گیرد.
+**گاه‌یار (GahYar)** یک **تقویم فارسی و شمسی برای ویندوز ۱۰ و ۱۱** است که کنار ساعت ویندوز، در ناحیهٔ اعلان‌ها (System Tray)، قرار می‌گیرد. تاریخ شمسی (جلالی)، میلادی و قمری، مناسبت‌ها و تعطیلات رسمی ایران را در یک رابط فارسی نمایش می‌دهد. برنامه رایگان، متن‌باز و قابل‌حمل است و با Rust و Win32 ساخته شده است.
+
+**GahYar is a free, open-source Persian calendar for Windows 10 and Windows 11.** This lightweight native Windows desktop app lives in the system tray and displays Jalali (Shamsi / Solar Hijri), Gregorian and Hijri dates, Iranian holidays and daily events. Download the portable `GahYar.exe` from GitHub Releases; no installation is required.
+
+<p align="center">
+  <a href="https://github.com/emadgh/GahYar/releases/latest">دانلود آخرین نسخه · Download for Windows</a>
+  · <a href="#english">English overview</a>
+  · <a href="https://github.com/emadgh/GahYar/issues">گزارش مشکل · Report an issue</a>
+</p>
 
 ## نمای برنامه
 
 <p align="center">
-  <img src="screenshot.jpg" width="100%" alt="نمای تقویم روشن و تیره و صفحه تنظیمات گاه‌یار">
+  <img src="screenshot.jpg" width="100%" alt="گاه‌یار GahYar Persian Calendar for Windows — تقویم شمسی، میلادی و قمری با تم روشن، تیره و تنظیمات فارسی">
 </p>
 
 ## دریافت برنامه
@@ -37,11 +45,17 @@
 - بروزرسانی کاملاً خودکار و بی‌صدا با امکان غیرفعال‌سازی
 - بررسی دستی بروزرسانی از پنجره درباره و منوی راست‌کلیک System Tray
 - نمایش مناسبت روز هنگام نگه‌داشتن نشانگر موس روی آن
-- امکان نمایش شماره روز شمسی با ارقام فارسی یا انگلیسی روی آیکن System Tray، رنگ متن مستقل سفید/مشکی و زمینهٔ شفاف یا رنگ تأکیدی (Accent)
+- امکان نمایش شمارهٔ روز تقویم اصلی با ارقام فارسی یا انگلیسی روی آیکن System Tray، رنگ متن مستقل سفید/مشکی و زمینهٔ شفاف یا رنگ تأکیدی (Accent)
 - نمایش تاریخ کامل تقویم اصلی در بالای برنامه
 - حالت نمایش روزانهٔ کوچک بدون جدول تقویم، با رفتن روزبه‌روز و نمایش مناسبت‌های همان روز
 - فونت Vazirmatn تعبیه‌شده در فایل اجرایی؛ بدون نیاز به نصب فونت
 - نمایش نام سازنده و نسخه برنامه با لینک وب‌سایت و مخزن GitHub
+
+## گاه‌یار چه کاری انجام می‌دهد؟
+
+اگر به دنبال تقویم شمسی کنار ساعت ویندوز، تقویم جلالی برای دسکتاپ یا نمایش مناسبت‌های ایران بدون باز کردن مرورگر هستید، گاه‌یار تاریخ‌ها و رویدادها را از آیکن کنار ساعت در دسترس قرار می‌دهد. تقویم اصلی را می‌توانید از میان شمسی، میلادی و قمری انتخاب کنید و تاریخ‌های دیگر را هم‌زمان ببینید.
+
+دادهٔ مناسبت‌های همراه این نسخه مربوط به **سال ۱۴۰۵** است؛ نمایش رویدادها به همان مجموعه‌داده وابسته است. استفاده از تقویم و مناسبت‌های تعبیه‌شده به اینترنت نیاز ندارد؛ دریافت بروزرسانی از GitHub به اینترنت نیاز دارد.
 
 ## استفاده
 
@@ -78,6 +92,53 @@ cargo build --release --target x86_64-pc-windows-msvc
 ```text
 target\x86_64-pc-windows-msvc\release\GahYar.exe
 ```
+
+<a id="english"></a>
+
+## English — GahYar Persian Calendar for Windows
+
+GahYar (گاه‌یار, also written گاه یار) is a native **Windows Persian / Jalali calendar** built with **Rust and Win32**. It provides a quick calendar popup from the Windows notification area, next to the clock, with a Persian right-to-left interface and an embedded Vazirmatn font.
+
+### Download and run
+
+1. Open [the latest GitHub release](https://github.com/emadgh/GahYar/releases/latest).
+2. Download `GahYar.exe` from **Assets** and run it on Windows 10 or Windows 11 (x64).
+3. Click the system tray icon to open the calendar; right-click it for the application menu.
+
+GahYar is portable. You can optionally install it in Program Files from its settings. To use a newly downloaded executable, exit the running instance from the tray menu first; launching a second instance activates the existing one.
+
+### Features
+
+- Jalali / Shamsi (Solar Hijri), Gregorian and Hijri calendars, with a selectable main calendar and secondary date displays.
+- Offline Iranian holidays and events supplied for the Persian year **1405**.
+- Daily Windows notifications showing the Persian date and today's events, with a settings toggle.
+- A one-time release-notes notification after an update; click it to read the full changelog.
+- A tray day-number icon that follows the main calendar and refreshes when the date changes.
+- Light and dark themes, custom colors with live preview, and adjustable interface scale.
+- Event previews on mouse hover, with an outline identifying the hovered day.
+- Double-click a day to copy its date; compact daily view and optional startup with Windows.
+- Automatic and manual update checks through GitHub Releases.
+- Content-sized message windows with scrolling for long text.
+
+The calendar and bundled event data work offline. Update checks and downloads require an internet connection. The interface is primarily in Persian; English calendar names and optional English tray digits are available.
+
+### Build from source
+
+On Windows, install stable Rust with the MSVC toolchain, Visual Studio C++ build tools and the Windows SDK (including `rc.exe`), then run:
+
+```powershell
+git clone https://github.com/emadgh/GahYar.git
+cd GahYar
+rustup target add x86_64-pc-windows-msvc
+cargo test --target x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+The executable is written to `target\x86_64-pc-windows-msvc\release\GahYar.exe`. The Vazirmatn font is bundled under its OFL license in `fonts`; application source code is licensed under [MIT](LICENSE).
+
+### Support and author
+
+Report bugs and suggest features through [GitHub Issues](https://github.com/emadgh/GahYar/issues). Created by [Emad Ghasemi (عماد قاسمی)](https://emadghasemi.ir).
 
 ## سازنده
 
