@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum CalendarKind {
     Jalali,
     Gregorian,
@@ -39,7 +39,9 @@ impl CalendarKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize, PartialOrd, Ord,
+)]
 pub struct Date {
     pub year: i32,
     pub month: u32,
@@ -317,6 +319,10 @@ fn jalali_month_length(year: i32, month: u32) -> u32 {
         }
         _ => 30,
     }
+}
+
+pub fn days_between_gregorian(from: Date, to: Date) -> i64 {
+    gregorian_to_jdn(to) - gregorian_to_jdn(from)
 }
 
 fn gregorian_to_jdn(date: Date) -> i64 {

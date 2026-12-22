@@ -97,7 +97,9 @@ pub struct Settings {
     pub show_hijri: bool,
     pub show_subtitles: bool,
     pub show_events: bool,
+    pub show_official_events: bool,
     pub notify_today: bool,
+    pub native_notifications: bool,
     pub show_tray_date: bool,
     pub auto_update: bool,
     pub tray_day_icon: bool,
@@ -122,7 +124,9 @@ impl Default for Settings {
             show_hijri: true,
             show_subtitles: true,
             show_events: true,
+            show_official_events: true,
             notify_today: true,
+            native_notifications: false,
             show_tray_date: true,
             auto_update: true,
             tray_day_icon: true,
@@ -187,8 +191,7 @@ impl Settings {
                     "primary" => settings.primary = crate::theme::parse_hex(value),
                     "accent" => settings.accent = crate::theme::parse_hex(value),
                     "ui_scale" => {
-                        settings.ui_scale =
-                            value.trim().parse::<u32>().unwrap_or(90).clamp(80, 125)
+                        settings.ui_scale = value.trim().parse::<u32>().unwrap_or(90).clamp(80, 125)
                     }
                     "main_calendar" => {
                         settings.main_calendar = CalendarKind::from_key(value.trim())
@@ -199,7 +202,9 @@ impl Settings {
                     "show_hijri" => settings.show_hijri = parse_bool(value),
                     "show_subtitles" => settings.show_subtitles = parse_bool(value),
                     "show_events" => settings.show_events = parse_bool(value),
+                    "show_official_events" => settings.show_official_events = parse_bool(value),
                     "notify_today" => settings.notify_today = parse_bool(value),
+                    "native_notifications" => settings.native_notifications = parse_bool(value),
                     "show_tray_date" => settings.show_tray_date = parse_bool(value),
                     "auto_update" => settings.auto_update = parse_bool(value),
                     "tray_day_icon" => settings.tray_day_icon = parse_bool(value),
@@ -256,7 +261,7 @@ impl Settings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme={}\nprimary={}\naccent={}\nui_scale={}\nmain_calendar={}\ncalendar_rtl={}\nshow_jalali={}\nshow_gregorian={}\nshow_hijri={}\nshow_subtitles={}\nshow_events={}\nnotify_today={}\nshow_tray_date={}\nauto_update={}\ntray_day_icon={}\ntray_english_digits={}\ntray_text_white={}\ntray_accent_background={}\ncompact_day={}\nautostart={}\n",
+            "theme={}\nprimary={}\naccent={}\nui_scale={}\nmain_calendar={}\ncalendar_rtl={}\nshow_jalali={}\nshow_gregorian={}\nshow_hijri={}\nshow_subtitles={}\nshow_events={}\nshow_official_events={}\nnotify_today={}\nnative_notifications={}\nshow_tray_date={}\nauto_update={}\ntray_day_icon={}\ntray_english_digits={}\ntray_text_white={}\ntray_accent_background={}\ncompact_day={}\nautostart={}\n",
             self.theme.key(),
             self.primary.map(crate::theme::hex).unwrap_or_default(),
             self.accent.map(crate::theme::hex).unwrap_or_default(),
@@ -268,7 +273,9 @@ impl Settings {
             self.show_hijri,
             self.show_subtitles,
             self.show_events,
+            self.show_official_events,
             self.notify_today,
+            self.native_notifications,
             self.show_tray_date,
             self.auto_update,
             self.tray_day_icon,

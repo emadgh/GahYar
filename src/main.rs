@@ -2,13 +2,19 @@
 
 mod calendar;
 mod color_picker;
+mod date_picker;
+mod event_toast;
+mod event_window;
 mod events;
+mod local_events;
 mod message_window;
 mod notifications;
+mod popup_motion;
 mod settings;
 mod settings_panel;
 mod settings_window;
 mod theme;
+mod time_picker;
 mod update;
 
 use std::ffi::c_void;
@@ -17,14 +23,14 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use calendar::{
     CalendarKind, Date, WEEKDAYS_SHORT, add_day, add_month, convert, days_in_month,
     first_weekday_saturday, from_gregorian, month_name, month_name_fa, to_gregorian,
 };
-use events::{CalendarEvent, EventStore};
+use events::EventStore;
 use settings::{Settings, Theme, set_autostart};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -44,7 +50,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const APP_NAME: &str = "گاه‌یار";
+const APP_NAME: &str = "GahYar";
 const WEBSITE_URL: &str = "https://emadghasemi.ir";
 const GITHUB_URL: &str = "https://github.com/emadgh/GahYar";
 const APP_ICON_ID: usize = 1;
@@ -60,12 +66,20 @@ const BASE_SETTINGS_HEIGHT: i32 = 966;
 const BASE_HEIGHT_COMPACT: i32 = 126;
 const BASE_ABOUT_WIDTH: i32 = 380;
 const BASE_ABOUT_HEIGHT: i32 = 300;
+const ABOUT_CHANGELOG_BUTTON: RECT = RECT {
+    left: 70,
+    top: 139,
+    right: 310,
+    bottom: 175,
+};
 const BASE_CONFIRM_WIDTH: i32 = 430;
 const BASE_CONFIRM_HEIGHT: i32 = 350;
 
 const GRID_LEFT: i32 = 18;
 const GRID_TOP: i32 = 159;
 const GRID_CONTENT_TOP_PADDING: i32 = 4;
+const DAY_DOT_TOP: i32 = 48;
+const DAY_DOT_BOTTOM: i32 = 52;
 const CELL_WIDTH: i32 = 56;
 const CELL_HEIGHT: i32 = 54;
 const GRID_WIDTH: i32 = CELL_WIDTH * 7;
@@ -84,6 +98,7 @@ const CMD_OPEN: usize = 1001;
 const CMD_SETTINGS: usize = 1002;
 const CMD_ABOUT: usize = 1003;
 const CMD_UPDATE: usize = 1004;
+const CMD_PERSONAL: usize = 1006;
 const CMD_EXIT: usize = 1005;
 const DATE_REFRESH_TIMER_ID: usize = 1;
 const UPDATE_CHECK_TIMER_ID: usize = 2;
@@ -111,10 +126,12 @@ enum ViewMode {
 struct AppState {
     settings: Settings,
     events: EventStore,
+    personal: local_events::Store,
     today_gregorian: Date,
     year: i32,
     month: u32,
     selected_day: Option<u32>,
+    event_day_chosen: bool,
     event_scroll: usize,
     hovered_cell: Option<i32>,
 }
@@ -138,13 +155,36 @@ impl AppState {
         Self {
             settings,
             events: EventStore::load(),
+            personal: local_events::Store::load(),
             today_gregorian,
             year: today_main.year,
             month: today_main.month,
             selected_day: Some(today_main.day),
+            event_day_chosen: false,
             event_scroll: 0,
             hovered_cell: None,
         }
+    }
+
+    fn official_events(&self, jalali: Date) -> Vec<&events::CalendarEvent> {
+        if self.settings.show_official_events {
+            self.events
+                .events_for_day(jalali.year, jalali.month, jalali.day)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn is_official_holiday(&self, jalali: Date) -> bool {
+        self.settings.show_official_events
+            && self
+                .events
+                .is_official_holiday(jalali.year, jalali.month, jalali.day)
+    }
+
+    fn personal_events(&self, primary: Date) -> impl Iterator<Item = &local_events::PersonalEvent> {
+        self.personal
+            .on(to_gregorian(self.settings.main_calendar, primary))
     }
 
     fn base_height(&self) -> i32 {
@@ -636,8 +676,21 @@ fn secondary_dates(app: &AppState, primary: Date) -> Vec<(CalendarKind, Date)> {
     values
 }
 
-fn event_items_for_view<'a>(app: &'a AppState) -> Vec<(u32, &'a CalendarEvent)> {
-    let mut items = Vec::new();
+struct EventItem<'a> {
+    day: u32,
+    title: &'a str,
+    holiday: bool,
+    source: EventSource<'a>,
+}
+
+enum EventSource<'a> {
+    Personal(&'a local_events::PersonalEvent),
+    Official(&'a events::CalendarEvent),
+}
+
+fn event_items_for_view(app: &AppState) -> Vec<EventItem<'_>> {
+    let mut personal = Vec::new();
+    let mut official = Vec::new();
     let main = app.settings.main_calendar;
     let first = app.selected_day.unwrap_or(1);
     let last = app
@@ -645,15 +698,76 @@ fn event_items_for_view<'a>(app: &'a AppState) -> Vec<(u32, &'a CalendarEvent)> 
         .unwrap_or(days_in_month(main, app.year, app.month));
     for day in first..=last {
         let primary = Date::new(app.year, app.month, day);
+        personal.extend(app.personal_events(primary).map(|event| EventItem {
+            day,
+            title: &event.title,
+            holiday: false,
+            source: EventSource::Personal(event),
+        }));
         let jalali = convert(primary, main, CalendarKind::Jalali);
-        for event in app
-            .events
-            .events_for_day(jalali.year, jalali.month, jalali.day)
-        {
-            items.push((day, event));
-        }
+        official.extend(
+            app.official_events(jalali)
+                .into_iter()
+                .map(|event| EventItem {
+                    day,
+                    title: &event.title,
+                    holiday: event.official_holiday,
+                    source: EventSource::Official(event),
+                }),
+        );
     }
-    items
+    personal.extend(official);
+    personal
+}
+
+const EVENT_ROW_TOP: i32 = 38;
+const EVENT_ROW_STEP: i32 = 30;
+const EVENT_ROW_HEIGHT: i32 = 28;
+const EVENT_ROW_COUNT: usize = 3;
+
+fn day_events_at(app: &AppState, x: i32, y: i32) -> Option<(Vec<event_window::DayEvent>, usize)> {
+    if !app.settings.show_events || !(40..=399).contains(&x) {
+        return None;
+    }
+    let offset = y - events_top(app) - EVENT_ROW_TOP;
+    if offset < 0 || offset % EVENT_ROW_STEP >= EVENT_ROW_HEIGHT {
+        return None;
+    }
+    let row = (offset / EVENT_ROW_STEP) as usize;
+    if row >= EVENT_ROW_COUNT {
+        return None;
+    }
+    let items = event_items_for_view(app);
+    let first = app
+        .event_scroll
+        .min(items.len().saturating_sub(EVENT_ROW_COUNT));
+    let clicked = first + row;
+    let day = items.get(clicked)?.day;
+    let date = to_gregorian(
+        app.settings.main_calendar,
+        Date::new(app.year, app.month, day),
+    );
+    let mut selected = 0;
+    let mut entries = Vec::new();
+    for (index, item) in items
+        .into_iter()
+        .enumerate()
+        .filter(|(_, item)| item.day == day)
+    {
+        if index == clicked {
+            selected = entries.len();
+        }
+        entries.push(match item.source {
+            EventSource::Personal(event) => {
+                event_window::DayEvent::Personal(local_events::EventOccurrence {
+                    event: event.clone(),
+                    date,
+                })
+            }
+            EventSource::Official(event) => event_window::DayEvent::Official(event.clone()),
+        });
+    }
+    Some((entries, selected))
 }
 
 fn events_top(app: &AppState) -> i32 {
@@ -681,6 +795,7 @@ fn move_calendar_day(app: &mut AppState, delta: i32) {
     app.year = next.year;
     app.month = next.month;
     app.selected_day = Some(next.day);
+    app.event_day_chosen = true;
     app.event_scroll = 0;
 }
 
@@ -954,28 +1069,29 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
             fonts.icon,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        if !compact {
-            if !today_is_active {
-                draw_round_fill(
-                    hdc,
-                    sr(RECT {
-                        left: 174,
-                        top: 83,
-                        right: 256,
-                        bottom: 108,
-                    }),
-                    palette.accent,
-                    scaled(12, scale),
-                );
+        if !app.personal.items().is_empty() {
+            let bounds = sr(MANAGE_EVENTS_BUTTON);
+            draw_round_fill(hdc, bounds, palette.surface_alt, scaled(11, scale));
+            draw_text(
+                hdc,
+                "≡",
+                bounds,
+                palette.muted,
+                fonts.icon,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        for (rect, label) in calendar_actions(app)
+            .into_iter()
+            .zip(["برو به امروز", "افزودن رویداد"])
+        {
+            if let Some(rect) = rect {
+                let rect = sr(rect);
+                draw_round_fill(hdc, rect, palette.accent, scaled(10, scale));
                 draw_text(
                     hdc,
-                    "برو به امروز",
-                    sr(RECT {
-                        left: 174,
-                        top: 83,
-                        right: 256,
-                        bottom: 108,
-                    }),
+                    label,
+                    rect,
                     palette.accent_text,
                     fonts.tiny,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING,
@@ -1027,6 +1143,7 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                 scaled(14, scale),
             );
 
+            let now = notifications::ReminderMoment::now();
             for cell in 0..42 {
                 let row = cell / 7;
                 let column = cell % 7;
@@ -1038,13 +1155,8 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                 let is_today = gregorian == app.today_gregorian;
                 let is_selected = in_current_month && app.selected_day == Some(primary.day);
                 let is_friday = column == 6;
-                let official_holiday =
-                    app.events
-                        .is_official_holiday(jalali.year, jalali.month, jalali.day);
-                let has_events = !app
-                    .events
-                    .events_for_day(jalali.year, jalali.month, jalali.day)
-                    .is_empty();
+                let official_holiday = app.is_official_holiday(jalali);
+                let has_events = !app.official_events(jalali).is_empty();
 
                 let left = GRID_LEFT + visual_column * CELL_WIDTH;
                 let top = GRID_TOP + GRID_CONTENT_TOP_PADDING + row * CELL_HEIGHT;
@@ -1052,7 +1164,7 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                     left: left + 3,
                     top: top + 3,
                     right: left + CELL_WIDTH - 3,
-                    bottom: top + CELL_HEIGHT - 3,
+                    bottom: top + CELL_HEIGHT,
                 });
                 if is_selected {
                     draw_round_fill(hdc, cell_rect, palette.selected, scaled(9, scale));
@@ -1080,7 +1192,7 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                             left: left + 1,
                             top: top + 1,
                             right: left + CELL_WIDTH - 1,
-                            bottom: top + CELL_HEIGHT - 1,
+                            bottom: top + CELL_HEIGHT,
                         }),
                         rgb(170, 170, 170),
                         scaled(10, scale),
@@ -1160,19 +1272,38 @@ unsafe fn paint_calendar(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Fo
                     );
                 }
 
-                if has_events {
+                let mut personal = app.personal_events(primary).peekable();
+                let has_personal = personal.peek().is_some();
+                let active = personal.any(|event| !event.expired(gregorian, now.date, now.time));
+                if has_events || has_personal {
                     let dot_color = if official_holiday {
                         palette.holiday
                     } else {
                         palette.event
                     };
-                    let dot_rect = sr(RECT {
-                        left: left + CELL_WIDTH / 2 - 2,
-                        top: top + 49,
-                        right: left + CELL_WIDTH / 2 + 3,
-                        bottom: top + 53,
-                    });
-                    draw_round_fill(hdc, dot_rect, dot_color, scaled(3, scale));
+                    let center = left + CELL_WIDTH / 2;
+                    let dot = |x: i32, color| {
+                        draw_round_fill(
+                            hdc,
+                            sr(RECT {
+                                left: x - 2,
+                                right: x + 3,
+                                top: top + DAY_DOT_TOP,
+                                bottom: top + DAY_DOT_BOTTOM,
+                            }),
+                            color,
+                            scaled(3, scale),
+                        );
+                    };
+                    if has_events {
+                        dot(center - if has_personal { 4 } else { 0 }, dot_color);
+                    }
+                    if has_personal {
+                        dot(
+                            center + if has_events { 4 } else { 0 },
+                            personal_event_color(palette, !active),
+                        );
+                    }
                 }
             }
         }
@@ -1195,23 +1326,22 @@ unsafe fn paint_day_tooltip(hdc: HDC, app: &AppState, palette: &Palette, fonts: 
     };
     let (primary, _) = adjacent_date(app.settings.main_calendar, app.year, app.month, cell);
     let jalali = convert(primary, app.settings.main_calendar, CalendarKind::Jalali);
-    let events = app
-        .events
-        .events_for_day(jalali.year, jalali.month, jalali.day);
-    if events.is_empty() {
+    let official = app.official_events(jalali);
+    let lines: Vec<_> = app
+        .personal_events(primary)
+        .map(|e| format!("• شخصی: {}", e.title))
+        .take(3)
+        .chain(official.iter().map(|e| format!("• {}", e.title)))
+        .take(3)
+        .collect();
+    if lines.is_empty() {
         return;
     }
-    let text = events
-        .iter()
-        .take(3)
-        .map(|event| format!("• {}", event.title))
-        .collect::<Vec<_>>()
-        .join("\n");
     let row = cell / 7;
     let logical_column = cell % 7;
     let visual_column = calendar_column(logical_column, app.settings.calendar_rtl);
     let width = 286;
-    let height = 34 + events.len().min(3) as i32 * 22;
+    let height = 34 + lines.len() as i32 * 22;
     let center = GRID_LEFT + visual_column * CELL_WIDTH + CELL_WIDTH / 2;
     let left = (center - width / 2).clamp(12, BASE_WIDTH - width - 12);
     let top = if row <= 2 {
@@ -1232,22 +1362,30 @@ unsafe fn paint_day_tooltip(hdc: HDC, app: &AppState, palette: &Palette, fonts: 
         );
         draw_round_fill(hdc, rect, palette.surface_alt, scaled(10, scale));
         draw_round_outline(hdc, rect, palette.accent, scaled(10, scale), 1);
-        draw_text(
-            hdc,
-            &text,
-            scaled_rect(
-                RECT {
-                    left: left + 12,
-                    top: top + 7,
-                    right: left + width - 12,
-                    bottom: top + height - 7,
-                },
-                scale,
-            ),
-            palette.text,
-            fonts.small,
-            DT_RIGHT | DT_VCENTER | DT_WORDBREAK | DT_RTLREADING,
-        );
+        for (index, line) in lines.iter().enumerate() {
+            let y = top + 10 + index as i32 * 22;
+            draw_text(
+                hdc,
+                line,
+                scaled_rect(
+                    RECT {
+                        left: left + 12,
+                        top: y,
+                        right: left + width - 12,
+                        bottom: y + 22,
+                    },
+                    scale,
+                ),
+                palette.text,
+                fonts.small,
+                DT_RIGHT
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_END_ELLIPSIS
+                    | DT_RTLREADING
+                    | DT_NOPREFIX,
+            );
+        }
     }
 }
 
@@ -1261,15 +1399,9 @@ unsafe fn update_day_hover(hwnd: HWND, x: i32, y: i32) {
         {
             let (primary, _) = adjacent_date(app.settings.main_calendar, app.year, app.month, cell);
             let jalali = convert(primary, app.settings.main_calendar, CalendarKind::Jalali);
-            if app
-                .events
-                .events_for_day(jalali.year, jalali.month, jalali.day)
-                .is_empty()
-            {
-                None
-            } else {
-                Some(cell)
-            }
+            (!app.official_events(jalali).is_empty()
+                || app.personal_events(primary).next().is_some())
+            .then_some(cell)
         } else {
             None
         };
@@ -1285,13 +1417,14 @@ unsafe fn update_day_hover(hwnd: HWND, x: i32, y: i32) {
 }
 
 fn grid_cell_at_point(compact: bool, rtl: bool, x: i32, y: i32) -> Option<i32> {
+    let first_row = GRID_TOP + GRID_CONTENT_TOP_PADDING;
     if compact
         || !(GRID_LEFT..GRID_LEFT + GRID_WIDTH).contains(&x)
-        || !(GRID_TOP..GRID_TOP + CELL_HEIGHT * 6).contains(&y)
+        || !(first_row..first_row + CELL_HEIGHT * 6).contains(&y)
     {
         return None;
     }
-    Some((y - GRID_TOP) / CELL_HEIGHT * 7 + calendar_column((x - GRID_LEFT) / CELL_WIDTH, rtl))
+    Some((y - first_row) / CELL_HEIGHT * 7 + calendar_column((x - GRID_LEFT) / CELL_WIDTH, rtl))
 }
 
 fn secondary_day_text(kind: CalendarKind, day: u32) -> String {
@@ -1320,9 +1453,9 @@ unsafe fn paint_events(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Font
         );
 
         let section_title = if let Some(day) = app.selected_day {
-            format!("مناسبت‌های روز {}", persian_digits(day))
+            format!("رویدادهای روز {}", persian_digits(day))
         } else {
-            "مناسبت‌های این ماه".to_string()
+            "رویدادهای این ماه".to_string()
         };
         draw_text(
             hdc,
@@ -1340,7 +1473,9 @@ unsafe fn paint_events(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Font
 
         let items = event_items_for_view(app);
         if items.is_empty() {
-            let message = if app.events.source_year
+            let message = if !app.settings.show_official_events {
+                "برای این بازه رویداد شخصی ثبت نشده است."
+            } else if app.events.source_year
                 == convert(
                     Date::new(app.year, app.month, 1),
                     app.settings.main_calendar,
@@ -1368,59 +1503,70 @@ unsafe fn paint_events(hdc: HDC, app: &AppState, palette: &Palette, fonts: &Font
             return;
         }
 
+        let now = notifications::ReminderMoment::now();
         let item_count = items.len();
-        let max_scroll = item_count.saturating_sub(3);
+        let max_scroll = item_count.saturating_sub(EVENT_ROW_COUNT);
         let start = app.event_scroll.min(max_scroll);
-        let mut y = top + 38;
-        for (day, event) in items.into_iter().skip(start).take(3) {
-            let item_bottom = y + 28;
-            let badge_color = if event.official_holiday {
-                palette.holiday
+        let mut y = top + EVENT_ROW_TOP;
+        for item in items.into_iter().skip(start).take(EVENT_ROW_COUNT) {
+            let item_bottom = y + EVENT_ROW_HEIGHT;
+            let (badge_color, title_color) = if let EventSource::Personal(event) = item.source {
+                let date = to_gregorian(
+                    app.settings.main_calendar,
+                    Date::new(app.year, app.month, item.day),
+                );
+                let color = personal_event_color(palette, event.expired(date, now.date, now.time));
+                draw_round_fill(
+                    hdc,
+                    sr(RECT {
+                        left: 40,
+                        top: y + 1,
+                        right: 351,
+                        bottom: item_bottom - 1,
+                    }),
+                    palette.calendar_panel,
+                    scaled(8, scale),
+                );
+                (color, color)
+            } else if item.holiday {
+                (palette.holiday, palette.holiday)
             } else {
-                palette.event
+                (palette.event, palette.text)
             };
-            draw_round_fill(
-                hdc,
-                sr(RECT {
-                    left: 356,
-                    top: y + 2,
-                    right: 399,
-                    bottom: item_bottom,
-                }),
-                palette.calendar_panel,
-                scaled(10, scale),
-            );
+            let badge = sr(RECT {
+                left: 356,
+                top: y + 2,
+                right: 399,
+                bottom: item_bottom,
+            });
+            draw_round_fill(hdc, badge, palette.calendar_panel, scaled(10, scale));
             draw_text(
                 hdc,
-                &persian_digits(day),
-                sr(RECT {
-                    left: 356,
-                    top: y + 2,
-                    right: 399,
-                    bottom: item_bottom,
-                }),
+                &persian_digits(item.day),
+                badge,
                 badge_color,
                 fonts.small,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING,
             );
             draw_text(
                 hdc,
-                &event.title,
+                item.title,
                 sr(RECT {
-                    left: 30,
+                    left: 44,
                     top: y,
-                    right: 348,
+                    right: 344,
                     bottom: item_bottom,
                 }),
-                if event.official_holiday {
-                    palette.holiday
-                } else {
-                    palette.text
-                },
+                title_color,
                 fonts.small,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_RTLREADING,
+                DT_RIGHT
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_END_ELLIPSIS
+                    | DT_RTLREADING
+                    | DT_NOPREFIX,
             );
-            y += 30;
+            y += EVENT_ROW_STEP;
         }
 
         if item_count > 3 {
@@ -1586,7 +1732,112 @@ fn point_from_lparam(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+fn calendar_actions(app: &AppState) -> [Option<RECT>; 2] {
+    let today = app.today_main();
+    let back_to_today = !app.settings.compact_day
+        && (app.year != today.year
+            || app.month != today.month
+            || app.selected_day != Some(today.day));
+    let add_event = app.event_day_chosen && app.selected_day.is_some();
+    let button = |center| RECT {
+        left: center - 44,
+        top: 84,
+        right: center + 44,
+        bottom: 108,
+    };
+    let center = BASE_WIDTH / 2;
+    match (back_to_today, add_event) {
+        (true, true) => [Some(button(center - 49)), Some(button(center + 49))],
+        (true, false) => [Some(button(center)), None],
+        (false, true) => [None, Some(button(center))],
+        (false, false) => [None, None],
+    }
+}
+
+const MANAGE_EVENTS_BUTTON: RECT = RECT {
+    left: 341,
+    top: 57,
+    right: 375,
+    bottom: 89,
+};
+
+fn personal_event_color(palette: &Palette, expired: bool) -> COLORREF {
+    let background = palette.calendar_panel;
+    let background = [
+        background as u8,
+        (background >> 8) as u8,
+        (background >> 16) as u8,
+    ];
+    let colors = if expired {
+        [[159, 159, 159], [111, 111, 111], [79, 79, 79]]
+    } else {
+        [[255, 215, 66], [149, 104, 0], [110, 75, 0]]
+    };
+    let [r, g, b] = colors
+        .into_iter()
+        .find(|&color| theme::contrast(color, background) >= 4.5)
+        .unwrap_or(if expired {
+            [219, 219, 219]
+        } else {
+            [255, 230, 122]
+        });
+    rgb(r, g, b)
+}
+
+fn personal_event_details(
+    kind: CalendarKind,
+    date: Date,
+    event: &local_events::PersonalEvent,
+) -> String {
+    let gregorian = to_gregorian(kind, date);
+    let now = notifications::ReminderMoment::now();
+    let status = if event.expired(gregorian, now.date, now.time) {
+        "گذشته"
+    } else {
+        "در پیش"
+    };
+    let mut details = format!(
+        "{} {} {} ({})  •  {}",
+        persian_digits(date.day),
+        month_name_fa(kind, date.month),
+        persian_digits(date.year),
+        kind.title(),
+        status
+    );
+    if let Some(time) = event.reminder {
+        details.push_str(&format!("\nساعت یادآوری: {}", time.label()));
+    }
+    if event.repeat != local_events::Repeat::Once {
+        details.push_str(&format!(
+            "\nتکرار: {}",
+            local_events::Repeat::LABELS[event.repeat.index()]
+        ));
+    }
+    details.push_str("\n\n");
+    details.push_str(if event.description.trim().is_empty() {
+        "توضیحی ثبت نشده است."
+    } else {
+        &event.description
+    });
+    details
+}
+
+fn point_in(rect: RECT, x: i32, y: i32) -> bool {
+    (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+}
+
+fn event_seed(app: &AppState) -> (CalendarKind, Date) {
+    let date = app.selected_day.map_or_else(
+        || app.today_main(),
+        |day| Date::new(app.year, app.month, day),
+    );
+    (app.settings.main_calendar, date)
+}
+
 unsafe fn handle_main_click(hwnd: HWND, x: i32, y: i32) {
+    let mut add_event = None;
+    let event_details;
+    let mut manage_events = false;
     let mut open_settings = false;
     let mut show_about_dialog = false;
     let mut open_website_link = false;
@@ -1597,8 +1848,12 @@ unsafe fn handle_main_click(hwnd: HWND, x: i32, y: i32) {
         let mut app = state().lock().unwrap();
         let x = unscaled(x, app.scale());
         let y = unscaled(y, app.scale());
+        let [today_button, add_button] = calendar_actions(&app);
+        event_details = day_events_at(&app, x, y);
         let footer_top = app.base_height() - BASE_FOOTER_HEIGHT;
-        if y >= footer_top {
+        if event_details.is_some() {
+            // The event row owns this click.
+        } else if y >= footer_top {
             if x >= 178 {
                 open_website_link = true;
             } else {
@@ -1629,6 +1884,7 @@ unsafe fn handle_main_click(hwnd: HWND, x: i32, y: i32) {
                     app.year = year;
                     app.month = month;
                     app.selected_day = None;
+                    app.event_day_chosen = false;
                     app.event_scroll = 0;
                 }
             } else if y >= 8 && y <= 48 && x >= 355 {
@@ -1646,16 +1902,14 @@ unsafe fn handle_main_click(hwnd: HWND, x: i32, y: i32) {
                     app.year = year;
                     app.month = month;
                     app.selected_day = None;
+                    app.event_day_chosen = false;
                     app.event_scroll = 0;
                 }
             } else if (54..=94).contains(&y) && x <= 62 {
                 show_about_dialog = true;
-            } else if (54..=94).contains(&y) && x >= 368 {
+            } else if (54..=94).contains(&y) && x >= 379 {
                 open_settings = true;
-            } else if !app.settings.compact_day
-                && (78..=113).contains(&y)
-                && (160..=270).contains(&x)
-            {
+            } else if today_button.is_some_and(|rect| point_in(rect, x, y)) {
                 let today = app.today_main();
                 let today_is_active = app.year == today.year
                     && app.month == today.month
@@ -1664,27 +1918,31 @@ unsafe fn handle_main_click(hwnd: HWND, x: i32, y: i32) {
                     app.year = today.year;
                     app.month = today.month;
                     app.selected_day = Some(today.day);
+                    app.event_day_chosen = false;
                     app.event_scroll = 0;
                 }
-            } else if !app.settings.compact_day
-                && (GRID_TOP..GRID_TOP + CELL_HEIGHT * 6).contains(&y)
-                && (GRID_LEFT..GRID_LEFT + GRID_WIDTH).contains(&x)
+            } else if add_button.is_some_and(|rect| point_in(rect, x, y)) {
+                add_event = Some(event_seed(&app));
+            } else if point_in(MANAGE_EVENTS_BUTTON, x, y) && !app.personal.items().is_empty() {
+                manage_events = true;
+            } else if let Some(cell) =
+                grid_cell_at_point(app.settings.compact_day, app.settings.calendar_rtl, x, y)
             {
-                let visual_column = (x - GRID_LEFT) / CELL_WIDTH;
-                let column = calendar_column(visual_column, app.settings.calendar_rtl);
-                let row = (y - GRID_TOP) / CELL_HEIGHT;
-                let cell = row * 7 + column;
                 let (clicked, in_current) =
                     adjacent_date(app.settings.main_calendar, app.year, app.month, cell);
                 if !in_current {
                     app.year = clicked.year;
                     app.month = clicked.month;
                 }
-                app.selected_day = if in_current && app.selected_day == Some(clicked.day) {
+                app.selected_day = if in_current
+                    && app.event_day_chosen
+                    && app.selected_day == Some(clicked.day)
+                {
                     None
                 } else {
                     Some(clicked.day)
                 };
+                app.event_day_chosen = app.selected_day.is_some();
                 app.event_scroll = 0;
             } else if app.settings.show_events
                 && (16..=36).contains(&x)
@@ -1708,6 +1966,15 @@ unsafe fn handle_main_click(hwnd: HWND, x: i32, y: i32) {
         InvalidateRect(hwnd, null(), 0);
     }
     settings_window::repaint_all();
+    if let Some((entries, selected)) = event_details {
+        event_window::show_day_events(hwnd, hwnd, "رویدادهای روز", entries, selected);
+    }
+    if let Some(seed) = add_event {
+        event_window::show_add(hwnd, seed);
+    }
+    if manage_events {
+        event_window::show_manager(hwnd);
+    }
     if open_settings {
         settings_window::show(hwnd);
     }
@@ -2326,7 +2593,11 @@ unsafe extern "system" fn confirm_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if unsafe { popup_motion::dialog_message(hwnd, msg, wparam) } {
+        return 0;
+    }
     match msg {
+        WM_LBUTTONUP | WM_KEYDOWN if popup_motion::is_closing(hwnd) => 0,
         WM_NCCREATE => {
             let create = lparam as *const CREATESTRUCTW;
             if create.is_null() {
@@ -2356,11 +2627,11 @@ unsafe extern "system" fn confirm_window_proc(
                     dialog.accepted = true;
                 }
                 unsafe {
-                    DestroyWindow(hwnd);
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             } else if (26..=204).contains(&x) && (292..=332).contains(&y) {
                 unsafe {
-                    DestroyWindow(hwnd);
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
             0
@@ -2372,19 +2643,13 @@ unsafe extern "system" fn confirm_window_proc(
                         dialog.accepted = true;
                     }
                     unsafe {
-                        DestroyWindow(hwnd);
+                        SendMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                 }
                 0x1B => unsafe {
-                    DestroyWindow(hwnd);
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 },
                 _ => {}
-            }
-            0
-        }
-        WM_CLOSE => {
-            unsafe {
-                DestroyWindow(hwnd);
             }
             0
         }
@@ -2407,6 +2672,7 @@ unsafe fn confirm_action(
     accept_label: &str,
     destructive: bool,
 ) -> bool {
+    settings_window::close();
     unsafe {
         let instance = GetModuleHandleW(null());
         let class_name = wide(CONFIRM_CLASS);
@@ -2453,9 +2719,8 @@ unsafe fn confirm_action(
             scaled(18, scale),
         );
         SetWindowRgn(hwnd, region, 1);
-        EnableWindow(owner, 0);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        popup_motion::lock_owner(owner, hwnd);
+        popup_motion::show_dialog(hwnd, false);
         SetFocus(hwnd);
 
         let mut message: MSG = zeroed();
@@ -2465,14 +2730,14 @@ unsafe fn confirm_action(
                 if result == 0 {
                     PostQuitMessage(message.wParam as i32);
                 }
+                DestroyWindow(hwnd);
                 break;
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
 
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
+        popup_motion::unlock_owner(owner, hwnd);
         dialog.accepted
     }
 }
@@ -2824,6 +3089,9 @@ unsafe fn schedule_date_refresh(hwnd: HWND) {
 }
 unsafe fn refresh_current_date(hwnd: HWND, force: bool) {
     let changed = state().lock().unwrap().refresh_today();
+    if changed {
+        notifications::today_changed(hwnd);
+    }
     if changed || force || TRAY_ICON_REFRESH_PENDING.load(Ordering::SeqCst) {
         unsafe {
             refresh_tray_tooltip(hwnd);
@@ -2886,14 +3154,32 @@ unsafe fn resize_main_window(hwnd: HWND, preserve_bottom: bool) {
         drop(app);
 
         let mut rect: RECT = zeroed();
-        GetWindowRect(hwnd, &mut rect);
+        if let Some(target) = popup_motion::target(hwnd) {
+            rect = target;
+            if !popup_motion::is_closing(hwnd) {
+                popup_motion::cancel(hwnd);
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            } else {
+                return;
+            }
+        } else {
+            GetWindowRect(hwnd, &mut rect);
+        }
         let x = rect.left;
         let y = if preserve_bottom {
             rect.bottom - height
         } else {
             rect.top
         };
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
         SetWindowRgn(hwnd, region, 1);
         settings_window::reposition();
@@ -2902,6 +3188,18 @@ unsafe fn resize_main_window(hwnd: HWND, preserve_bottom: bool) {
 
 unsafe fn show_popup(hwnd: HWND) {
     unsafe {
+        if let Some(dialog) = popup_motion::active_modal(hwnd) {
+            popup_motion::activate(dialog);
+            return;
+        }
+        if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 {
+            popup_motion::activate(GetLastActivePopup(hwnd));
+            return;
+        }
+        if IsWindowVisible(hwnd) != 0 && !popup_motion::is_closing(hwnd) {
+            popup_motion::activate(hwnd);
+            return;
+        }
         refresh_current_date(hwnd, false);
         let app = state().lock().unwrap();
         let width = scaled(BASE_WIDTH, app.scale());
@@ -2919,24 +3217,73 @@ unsafe fn show_popup(hwnd: HWND) {
         let mut x = cursor.x - width / 2;
         x = x.max(work.left + 8).min(work.right - width - 8);
         let y = work.bottom - height - 8;
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
         SetWindowRgn(hwnd, region, 1);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        popup_motion::open(
+            hwnd,
+            RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+        );
+        popup_motion::activate(hwnd);
         InvalidateRect(hwnd, null(), 0);
         settings_window::reposition();
     }
 }
 
-unsafe fn toggle_popup(hwnd: HWND) {
-    unsafe {
-        if IsWindowVisible(hwnd) != 0 {
-            settings_window::close();
-            ShowWindow(hwnd, SW_HIDE);
-        } else {
-            show_popup(hwnd);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayAction {
+    None,
+    Show,
+    Hide,
+}
+
+fn tray_left_button(press: &AtomicU8, message: u32, visible: bool) -> TrayAction {
+    match message {
+        WM_LBUTTONDOWN => {
+            press.store(if visible { 2 } else { 1 }, Ordering::Relaxed);
+            TrayAction::None
         }
+        WM_LBUTTONDBLCLK => {
+            press.store(3, Ordering::Relaxed);
+            TrayAction::None
+        }
+        WM_LBUTTONUP => match press.swap(0, Ordering::Relaxed) {
+            3 => TrayAction::None,
+            2 => TrayAction::Hide,
+            1 => TrayAction::Show,
+            _ if visible => TrayAction::Hide,
+            _ => TrayAction::Show,
+        },
+        _ => TrayAction::None,
+    }
+}
+
+unsafe fn hide_popup(hwnd: HWND) {
+    unsafe {
+        settings_window::close();
+        if !popup_motion::close(hwnd) {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn pointer_on_tray(hwnd: HWND) -> bool {
+    unsafe {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ID,
+            ..zeroed()
+        };
+        let mut rect: RECT = zeroed();
+        let mut point: POINT = zeroed();
+        Shell_NotifyIconGetRect(&id, &mut rect) == 0
+            && GetCursorPos(&mut point) != 0
+            && point_in(rect, point.x, point.y)
     }
 }
 
@@ -2968,6 +3315,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let exit = wide("خروج");
         AppendMenuW(menu, MF_STRING, CMD_OPEN, open.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_SETTINGS, settings_text.as_ptr());
+        if !state().lock().unwrap().personal.items().is_empty() {
+            AppendMenuW(menu, MF_STRING, CMD_PERSONAL, wide("رویدادهای من").as_ptr());
+        }
         AppendMenuW(menu, MF_STRING, CMD_ABOUT, about.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_UPDATE, update_text.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -2991,6 +3341,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 show_popup(hwnd);
                 settings_window::show(hwnd);
             }
+            CMD_PERSONAL => event_window::show_manager(hwnd),
             CMD_ABOUT => show_about(hwnd),
             CMD_UPDATE => request_manual_update(hwnd),
             CMD_EXIT => {
@@ -3008,6 +3359,30 @@ unsafe extern "system" fn main_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    static DISMISS_CLICK: AtomicBool = AtomicBool::new(false);
+    let modal = popup_motion::active_modal(hwnd);
+    match msg {
+        WM_MOUSEACTIVATE if modal.is_some() => return MA_NOACTIVATE as isize,
+        WM_LBUTTONDOWN => {
+            let dismiss = modal.is_some() || settings_window::is_open();
+            DISMISS_CLICK.store(dismiss, Ordering::Relaxed);
+            if let Some(dialog) = modal {
+                unsafe { SendMessageW(dialog, popup_motion::WM_DISMISS_FROM_CALENDAR, 0, 0) };
+                return 0;
+            }
+            if dismiss {
+                settings_window::close();
+                return 0;
+            }
+        }
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK
+            if modal.is_some() || DISMISS_CLICK.load(Ordering::Relaxed) =>
+        {
+            return 0;
+        }
+        WM_KEYDOWN | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_CLOSE if modal.is_some() => return 0,
+        _ => {}
+    }
     match msg {
         WM_CREATE => {
             unsafe {
@@ -3101,6 +3476,19 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
+        WM_TIMER if wparam == popup_motion::TIMER => {
+            if matches!(
+                unsafe { popup_motion::tick(hwnd) },
+                popup_motion::Step::Opened
+            ) {
+                settings_window::reposition();
+            }
+            0
+        }
+        WM_TIMER if wparam == notifications::REMINDER_TIMER_ID => {
+            notifications::check_reminders(hwnd);
+            0
+        }
         WM_TIMER if wparam == notifications::TIMER_ID => {
             notifications::tick(hwnd);
             0
@@ -3114,6 +3502,7 @@ unsafe extern "system" fn main_window_proc(
         WM_TIMECHANGE | WM_SETTINGCHANGE => {
             unsafe {
                 refresh_current_date(hwnd, true);
+                notifications::check_reminders(hwnd);
             }
             0
         }
@@ -3125,6 +3514,7 @@ unsafe extern "system" fn main_window_proc(
         {
             unsafe {
                 refresh_current_date(hwnd, true);
+                notifications::check_reminders(hwnd);
             }
             1
         }
@@ -3152,12 +3542,9 @@ unsafe extern "system" fn main_window_proc(
         }
         WM_KEYDOWN => {
             match wparam as u32 {
-                0x1B => {
-                    settings_window::close();
-                    unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
-                }
+                0x1B => unsafe {
+                    hide_popup(hwnd);
+                },
                 0x74 => {
                     state().lock().unwrap().events = EventStore::load();
                     unsafe {
@@ -3181,6 +3568,7 @@ unsafe extern "system" fn main_window_proc(
                             app.year = year;
                             app.month = month;
                             app.selected_day = None;
+                            app.event_day_chosen = false;
                             app.event_scroll = 0;
                         }
                     }
@@ -3194,10 +3582,12 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_ACTIVATE => {
-            if (wparam as u32 & 0xffff) == WA_INACTIVE {
+            if (wparam as u32 & 0xffff) == WA_INACTIVE && !pointer_on_tray(hwnd) {
                 unsafe {
                     PostMessageW(hwnd, WM_DISMISS_POPUPS, 0, 0);
                 }
+            } else if wparam as u16 != WA_INACTIVE as u16 {
+                event_toast::raise_visible();
             }
             0
         }
@@ -3206,9 +3596,8 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_CLOSE => {
-            settings_window::close();
             unsafe {
-                ShowWindow(hwnd, SW_HIDE);
+                hide_popup(hwnd);
             }
             0
         }
@@ -3228,10 +3617,28 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_TRAY if color_picker::is_open() => 0,
+        WM_TRAY
+            if modal.is_some()
+                || unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0
+                } =>
+        {
+            if matches!(lparam as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) {
+                unsafe {
+                    popup_motion::activate(modal.unwrap_or_else(|| GetLastActivePopup(hwnd)))
+                };
+            }
+            0
+        }
         WM_TRAY => {
             match lparam as u32 {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => unsafe {
-                    toggle_popup(hwnd);
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => unsafe {
+                    static PRESS: AtomicU8 = AtomicU8::new(0);
+                    match tray_left_button(&PRESS, lparam as u32, IsWindowVisible(hwnd) != 0) {
+                        TrayAction::Show => show_popup(hwnd),
+                        TrayAction::Hide => hide_popup(hwnd),
+                        TrayAction::None => {}
+                    }
                 },
                 WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
                     show_tray_menu(hwnd);
@@ -3241,16 +3648,18 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         _ if msg == taskbar_created_message() => {
-            state().lock().unwrap().refresh_today();
             unsafe {
                 add_tray_icon(hwnd);
                 refresh_current_date(hwnd, true);
+                notifications::check_reminders(hwnd);
             }
             0
         }
         WM_DESTROY => {
             unsafe {
+                popup_motion::cancel(hwnd);
                 KillTimer(hwnd, notifications::TIMER_ID);
+                KillTimer(hwnd, notifications::REMINDER_TIMER_ID);
                 KillTimer(hwnd, DATE_REFRESH_TIMER_ID);
                 KillTimer(hwnd, UPDATE_CHECK_TIMER_ID);
                 remove_tray_icon(hwnd);
@@ -3266,9 +3675,10 @@ unsafe fn show_about(owner: HWND) {
     unsafe {
         let existing = ABOUT_HWND.load(Ordering::SeqCst) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
-            SetForegroundWindow(existing);
+            popup_motion::activate(existing);
             return;
         }
+        settings_window::close();
         let instance = GetModuleHandleW(null());
         let class_name = wide(ABOUT_CLASS);
         let title = wide("درباره گاه‌یار");
@@ -3276,7 +3686,22 @@ unsafe fn show_about(owner: HWND) {
         let width = scaled(BASE_ABOUT_WIDTH, scale);
         let height = scaled(BASE_ABOUT_HEIGHT, scale);
         let mut owner_rect: RECT = zeroed();
-        GetWindowRect(owner, &mut owner_rect);
+        if IsWindowVisible(owner) != 0 {
+            owner_rect = popup_motion::target(owner).unwrap_or_else(|| {
+                GetWindowRect(owner, &mut owner_rect);
+                owner_rect
+            });
+        } else {
+            let mut cursor = zeroed();
+            GetCursorPos(&mut cursor);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            );
+            owner_rect = info.rcWork;
+        }
         let x = owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2;
         let y = owner_rect.top + (owner_rect.bottom - owner_rect.top - height) / 2;
         let hwnd = CreateWindowExW(
@@ -3306,8 +3731,9 @@ unsafe fn show_about(owner: HWND) {
             scaled(18, scale),
         );
         SetWindowRgn(hwnd, region, 1);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        popup_motion::lock_owner(owner, hwnd);
+        popup_motion::show_dialog(hwnd, false);
+        SetFocus(hwnd);
     }
 }
 
@@ -3393,19 +3819,21 @@ unsafe fn paint_about(hwnd: HWND) {
             fonts.small,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+        let changelog_button = scaled_rect(ABOUT_CHANGELOG_BUTTON, scale);
+        draw_round_fill(
+            hdc,
+            changelog_button,
+            palette.surface_alt,
+            scaled(12, scale),
+        );
         draw_text(
             hdc,
-            &format!("نسخه {}", persian_digits(env!("CARGO_PKG_VERSION"))),
-            scaled_rect(
-                RECT {
-                    left: 34,
-                    top: 136,
-                    right: 346,
-                    bottom: 172,
-                },
-                scale,
+            &format!(
+                "نسخه {}  ·  تغییرات نسخه",
+                persian_digits(env!("CARGO_PKG_VERSION"))
             ),
-            palette.muted,
+            changelog_button,
+            palette.accent_label,
             fonts.small,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING,
         );
@@ -3495,20 +3923,44 @@ unsafe fn paint_about(hwnd: HWND) {
     }
 }
 
+unsafe fn show_about_changelog(owner: HWND) {
+    let title = format!(
+        "تغییرات گاه‌یار {}",
+        persian_digits(env!("CARGO_PKG_VERSION"))
+    );
+    unsafe {
+        message_window::show_changelog(owner, &title, &notifications::current_release_notes())
+    };
+}
+
 unsafe extern "system" fn about_window_proc(
     hwnd: HWND,
     msg: u32,
-    _wparam: WPARAM,
+    wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if unsafe { popup_motion::dialog_message(hwnd, msg, wparam) } {
+        return 0;
+    }
     match msg {
+        WM_NCHITTEST if !popup_motion::is_closing(hwnd) => unsafe {
+            let (x, y) = point_from_lparam(lparam);
+            let mut point = POINT { x, y };
+            ScreenToClient(hwnd, &mut point);
+            let scale = state().lock().unwrap().scale();
+            if (0..scaled(52, scale)).contains(&point.y) {
+                HTCAPTION as isize
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        },
         WM_PAINT => {
             unsafe {
                 paint_about(hwnd);
             }
             0
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONUP if !popup_motion::is_closing(hwnd) => {
             let (x, y) = point_from_lparam(lparam);
             let scale = state().lock().unwrap().scale();
             let x = unscaled(x, scale);
@@ -3521,6 +3973,8 @@ unsafe extern "system" fn about_window_proc(
                 unsafe {
                     open_github(hwnd);
                 }
+            } else if point_in(ABOUT_CHANGELOG_BUTTON, x, y) {
+                unsafe { show_about_changelog(hwnd) };
             } else if (60..=320).contains(&x) && (178..=232).contains(&y) {
                 let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
                 if !owner.is_null() {
@@ -3531,28 +3985,30 @@ unsafe extern "system" fn about_window_proc(
                 }
             } else if (100..=280).contains(&x) && (236..=288).contains(&y) {
                 unsafe {
-                    DestroyWindow(hwnd);
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
             0
         }
-        WM_KEYDOWN if _wparam as u32 == 0x1B => {
+        WM_KEYDOWN if wparam as u32 == 0x1B => {
             unsafe {
-                DestroyWindow(hwnd);
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             0
         }
-        WM_CLOSE => {
-            unsafe {
-                DestroyWindow(hwnd);
-            }
+        WM_KEYDOWN if matches!(wparam, 13 | 32) && !popup_motion::is_closing(hwnd) => {
+            unsafe { show_about_changelog(hwnd) };
             0
         }
         WM_DESTROY => {
             ABOUT_HWND.store(0, Ordering::SeqCst);
+            unsafe {
+                let owner = GetWindow(hwnd, GW_OWNER);
+                popup_motion::unlock_owner(owner, hwnd);
+            }
             0
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, _wparam, lparam) },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -3674,6 +4130,122 @@ fn main() {
 #[cfg(test)]
 mod layout_tests {
     #[test]
+    fn recurring_events_are_visible_and_take_priority_over_official_occasions() {
+        use super::*;
+        let mut app = AppState {
+            settings: Settings::default(),
+            events: EventStore::load(),
+            personal: local_events::Store::fixture(vec![local_events::PersonalEvent {
+                id: 1,
+                title: "دیدار هفتگی".into(),
+                description: String::new(),
+                calendar: CalendarKind::Jalali,
+                start: Date::new(1405, 1, 1),
+                repeat: local_events::Repeat::Weekly,
+                reminder: None,
+                remind_from: None,
+            }]),
+            today_gregorian: to_gregorian(CalendarKind::Jalali, Date::new(1405, 1, 1)),
+            year: 1405,
+            month: 1,
+            selected_day: None,
+            event_day_chosen: false,
+            event_scroll: 0,
+            hovered_cell: None,
+        };
+        app.settings.main_calendar = CalendarKind::Jalali;
+        assert!(app.personal_events(Date::new(1405, 1, 1)).next().is_some());
+        assert!(app.personal_events(Date::new(1405, 1, 8)).next().is_some());
+        assert!(app.personal_events(Date::new(1405, 1, 9)).next().is_none());
+        let entries = event_items_for_view(&app);
+        let personal_dates: Vec<_> = entries
+            .iter()
+            .take_while(|item| matches!(item.source, EventSource::Personal(_)))
+            .map(|item| item.day)
+            .collect();
+        assert_eq!(personal_dates, [1, 8, 15, 22, 29]);
+        assert!(
+            entries
+                .iter()
+                .skip(5)
+                .any(|item| matches!(item.source, EventSource::Official(_)))
+        );
+        app.selected_day = Some(1);
+        let (events, selected) =
+            day_events_at(&app, 150, events_top(&app) + EVENT_ROW_TOP + EVENT_ROW_STEP).unwrap();
+        assert_eq!(selected, 1);
+        assert!(matches!(&events[0], event_window::DayEvent::Personal(_)));
+        assert!(
+            matches!(&events[selected], event_window::DayEvent::Official(event) if event.jalali_day == 1)
+        );
+        app.selected_day = None;
+        app.settings.show_official_events = false;
+        assert_eq!(event_items_for_view(&app).len(), 5);
+        assert!(!app.is_official_holiday(Date::new(1405, 1, 1)));
+        app.event_scroll = 1;
+        let (entries, selected) =
+            day_events_at(&app, 150, events_top(&app) + EVENT_ROW_TOP).unwrap();
+        let [event_window::DayEvent::Personal(entry)] = entries.as_slice() else {
+            panic!("expected only personal events from the clicked date");
+        };
+        assert_eq!(selected, 0);
+        let occurrence = entry.date;
+        assert_eq!(
+            occurrence,
+            to_gregorian(CalendarKind::Jalali, Date::new(1405, 1, 8))
+        );
+        let event = &entry.event;
+        let noon = local_events::ReminderTime {
+            hour: 12,
+            minute: 0,
+        };
+        assert!(!event.expired(occurrence, occurrence, noon));
+        assert!(event.expired(
+            occurrence,
+            add_day(CalendarKind::Gregorian, occurrence, 1),
+            noon
+        ));
+        assert!(!event.expired(
+            occurrence,
+            add_day(CalendarKind::Gregorian, occurrence, -1),
+            noon
+        ));
+        let mut timed = event.clone();
+        timed.reminder = local_events::ReminderTime::new(11, 5);
+        assert!(timed.expired(occurrence, occurrence, noon));
+    }
+
+    #[test]
+    fn tray_click_keeps_the_initial_intent_when_focus_changes() {
+        use super::*;
+        let press = AtomicU8::new(0);
+        assert_eq!(
+            tray_left_button(&press, WM_LBUTTONDOWN, true),
+            TrayAction::None
+        );
+        assert_eq!(
+            tray_left_button(&press, WM_LBUTTONUP, false),
+            TrayAction::Hide
+        );
+        assert_eq!(
+            tray_left_button(&press, WM_LBUTTONDBLCLK, false),
+            TrayAction::None
+        );
+        assert_eq!(
+            tray_left_button(&press, WM_LBUTTONUP, false),
+            TrayAction::None
+        );
+        assert_eq!(
+            tray_left_button(&press, WM_LBUTTONDOWN, false),
+            TrayAction::None
+        );
+        assert_eq!(
+            tray_left_button(&press, WM_LBUTTONUP, false),
+            TrayAction::Show
+        );
+    }
+
+    #[test]
     fn date_timer_aligns_with_midnight_and_keeps_clock_watchdog() {
         use super::*;
         let mut local: SYSTEMTIME = unsafe { zeroed() };
@@ -3708,10 +4280,12 @@ mod layout_tests {
                         ..Settings::default()
                     },
                     events: EventStore::load(),
+                    personal: local_events::Store::default(),
                     today_gregorian: old,
                     year: primary.year,
                     month: primary.month,
                     selected_day: Some(primary.day),
+                    event_day_chosen: false,
                     event_scroll: 2,
                     hovered_cell: Some(1),
                 };
@@ -3736,10 +4310,12 @@ mod layout_tests {
         let mut app = AppState {
             settings: Settings::default(),
             events: EventStore::load(),
+            personal: local_events::Store::default(),
             today_gregorian: gregorian,
             year: 1405,
             month: 7,
             selected_day: Some(13),
+            event_day_chosen: false,
             event_scroll: 0,
             hovered_cell: None,
         };
@@ -3768,18 +4344,20 @@ mod layout_tests {
         assert!(secondary_ranges(&app).is_empty());
     }
     #[test]
-    fn compact_view_has_no_calendar_grid_hit_targets() {
+    fn calendar_grid_hits_match_event_dots_and_are_disabled_in_compact_view() {
         use super::*;
         for rtl in [false, true] {
             for row in 0..6 {
                 for column in 0..7 {
                     let x = GRID_LEFT + column * CELL_WIDTH + 10;
-                    let y = GRID_TOP + row * CELL_HEIGHT + 10;
-                    assert_eq!(grid_cell_at_point(true, rtl, x, y), None);
-                    assert_eq!(
-                        grid_cell_at_point(false, rtl, x, y),
-                        Some(row * 7 + calendar_column(column, rtl))
-                    );
+                    let top = GRID_TOP + GRID_CONTENT_TOP_PADDING + row * CELL_HEIGHT;
+                    for y in [top + 10, top + DAY_DOT_BOTTOM - 1] {
+                        assert_eq!(grid_cell_at_point(true, rtl, x, y), None);
+                        assert_eq!(
+                            grid_cell_at_point(false, rtl, x, y),
+                            Some(row * 7 + calendar_column(column, rtl))
+                        );
+                    }
                 }
             }
         }

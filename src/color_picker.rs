@@ -146,12 +146,7 @@ pub fn save_colors(settings: &mut Settings, colors: ThemeColors) -> std::io::Res
 
 pub fn report_error(hwnd: HWND, message: &str) {
     unsafe {
-        MessageBoxW(
-            hwnd,
-            crate::wide(message).as_ptr(),
-            crate::wide("گاه‌یار").as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
+        crate::show_message(hwnd, "گاه‌یار", message, MB_OK | MB_ICONERROR);
     }
 }
 

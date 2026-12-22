@@ -14,9 +14,17 @@ struct Dialog {
     text_height: i32,
     scroll: i32,
 }
-fn dimensions(text: i32, scale: u32, work_height: i32) -> (i32, i32) {
+const WIDTH: i32 = 540;
+const CHANGELOG_HEIGHT: i32 = 520;
+
+fn dimensions(text: i32, scale: u32, work_height: i32, changelog: bool) -> (i32, i32) {
     let chrome = scaled(136, scale);
-    let height = (text + chrome).min((work_height - 32).max(chrome + 24));
+    let desired = if changelog {
+        scaled(CHANGELOG_HEIGHT, scale)
+    } else {
+        text + chrome
+    };
+    let height = desired.min((work_height - 32).max(chrome + 24));
     (height, (height - chrome).max(1))
 }
 unsafe fn data(hwnd: HWND) -> &'static mut Dialog {
@@ -29,7 +37,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             return 1;
         }
+        if popup_motion::dialog_message(hwnd, msg, wp) {
+            return 0;
+        }
         match msg {
+            WM_LBUTTONUP | WM_KEYDOWN if popup_motion::is_closing(hwnd) => 0,
             WM_PAINT => {
                 let d = data(hwnd);
                 let mut ps: PAINTSTRUCT = zeroed();
@@ -120,12 +132,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     && y <= r.bottom - scaled(14, d.scale))
                     || (x >= r.right - pad - 28 && y >= pad && y <= pad + 28)
                 {
-                    DestroyWindow(hwnd);
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 0
             }
             WM_KEYDOWN if wp == 13 || wp == 27 || wp == 32 => {
-                DestroyWindow(hwnd);
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 0
             }
             WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN => {
@@ -193,16 +205,36 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 hit
             }
-            WM_CLOSE => {
-                DestroyWindow(hwnd);
-                0
-            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 }
 pub unsafe fn show(owner: HWND, title: &str, body: &str) -> i32 {
+    unsafe { show_dialog(owner, title, body, false) }
+}
+
+pub unsafe fn show_changelog(owner: HWND, title: &str, body: &str) {
+    unsafe { show_dialog(owner, title, body, true) };
+}
+
+unsafe fn show_dialog(owner: HWND, title: &str, body: &str, changelog: bool) -> i32 {
+    settings_window::close();
     unsafe {
+        let active = GetLastActivePopup(owner);
+        let owner = if let Some(dialog) = popup_motion::active_modal(owner) {
+            if popup_motion::is_closing(dialog) {
+                return 0;
+            }
+            dialog
+        } else if IsWindowEnabled(owner) == 0
+            && !active.is_null()
+            && IsWindowVisible(active) != 0
+            && !popup_motion::is_closing(active)
+        {
+            active
+        } else {
+            owner
+        };
         let instance = GetModuleHandleW(null());
         let class = wide(CLASS);
         let wc = WNDCLASSW {
@@ -227,9 +259,9 @@ pub unsafe fn show(owner: HWND, title: &str, body: &str) -> i32 {
             .lock()
             .unwrap()
             .scale()
-            .min(((work.right - work.left - 32).max(1) * 100 / 540) as u32)
+            .min(((work.right - work.left - 32).max(1) * 100 / WIDTH) as u32)
             .max(1);
-        let width = scaled(540, scale);
+        let width = scaled(WIDTH, scale);
         let pad = scaled(24, scale);
         let dc = GetDC(owner);
         let fonts = Fonts::create(scale);
@@ -252,7 +284,7 @@ pub unsafe fn show(owner: HWND, title: &str, body: &str) -> i32 {
         fonts.destroy();
         ReleaseDC(owner, dc);
         let text_height = (rect.bottom - rect.top).max(scaled(24, scale));
-        let (height, page) = dimensions(text_height, scale, work.bottom - work.top);
+        let (height, page) = dimensions(text_height, scale, work.bottom - work.top, changelog);
         let mut d = Dialog {
             title: title.into(),
             body: body.into(),
@@ -277,7 +309,7 @@ pub unsafe fn show(owner: HWND, title: &str, body: &str) -> i32 {
         if hwnd.is_null() {
             return 0;
         }
-        OPEN.store(hwnd as isize, Ordering::SeqCst);
+        let previous = OPEN.swap(hwnd as isize, Ordering::SeqCst);
         let si = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE,
@@ -287,12 +319,8 @@ pub unsafe fn show(owner: HWND, title: &str, body: &str) -> i32 {
             ..zeroed()
         };
         SetScrollInfo(hwnd, SB_VERT, &si, 1);
-        let enabled = IsWindowEnabled(owner) != 0;
-        if enabled {
-            EnableWindow(owner, 0);
-        }
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        popup_motion::lock_owner(owner, hwnd);
+        popup_motion::show_dialog(hwnd, false);
         SetFocus(hwnd);
         let mut msg: MSG = zeroed();
         while IsWindow(hwnd) != 0 {
@@ -309,11 +337,8 @@ pub unsafe fn show(owner: HWND, title: &str, body: &str) -> i32 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        OPEN.store(0, Ordering::SeqCst);
-        if enabled && IsWindow(owner) != 0 {
-            EnableWindow(owner, 1);
-            SetForegroundWindow(owner);
-        }
+        OPEN.store(previous, Ordering::SeqCst);
+        popup_motion::unlock_owner(owner, hwnd);
         IDOK
     }
 }
@@ -322,11 +347,18 @@ mod tests {
     use super::*;
     #[test]
     fn height_grows_and_long_text_stays_on_screen() {
-        let short = dimensions(40, 100, 900);
-        let medium = dimensions(300, 100, 900);
-        let long = dimensions(2000, 100, 900);
+        let short = dimensions(40, 100, 900, false);
+        let medium = dimensions(300, 100, 900, false);
+        let long = dimensions(2000, 100, 900, false);
         assert!(medium.0 > short.0);
         assert_eq!(long.0, 868);
         assert!(long.1 < 2000);
+    }
+
+    #[test]
+    fn changelog_height_is_independent_of_text_length() {
+        assert_eq!(dimensions(40, 100, 900, true), (520, 384));
+        assert_eq!(dimensions(2000, 100, 900, true), (520, 384));
+        assert_eq!(dimensions(2000, 100, 440, true), (408, 272));
     }
 }

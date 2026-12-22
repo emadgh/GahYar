@@ -3,6 +3,7 @@ use crate::*;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU32;
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
 static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
 static OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -40,6 +41,8 @@ fn belongs_to_popup(main: HWND, foreground: HWND) -> bool {
 pub fn dismiss_if_outside(main: HWND) {
     unsafe {
         if EXITING.load(Ordering::SeqCst)
+            || popup_motion::active_modal(main).is_some()
+            || IsWindowEnabled(main) == 0
             || color_picker::is_open()
             || message_window::is_open()
             || CONFIRM_HWND.load(Ordering::SeqCst) != 0
@@ -48,11 +51,10 @@ pub fn dismiss_if_outside(main: HWND) {
             return;
         }
         let foreground = GetForegroundWindow();
-        if belongs_to_popup(main, foreground) {
+        if belongs_to_popup(main, foreground) || pointer_on_tray(main) {
             return;
         }
-        close();
-        ShowWindow(main, SW_HIDE);
+        hide_popup(main);
     }
 }
 
@@ -60,7 +62,9 @@ pub fn close() {
     let hwnd = window();
     if !hwnd.is_null() {
         unsafe {
-            DestroyWindow(hwnd);
+            if !popup_motion::close_in_direction(hwnd, true) {
+                DestroyWindow(hwnd);
+            }
         }
     }
 }
@@ -68,8 +72,12 @@ pub fn close() {
 pub fn show(main: HWND) {
     unsafe {
         if is_open() {
-            reposition();
-            SetForegroundWindow(window());
+            if popup_motion::is_closing(window()) {
+                popup_motion::show_dialog(window(), true);
+            } else {
+                reposition();
+                popup_motion::activate(window());
+            }
             return;
         }
         let instance = GetModuleHandleW(null());
@@ -107,8 +115,7 @@ pub fn show(main: HWND) {
             return;
         }
         reposition();
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        popup_motion::show_dialog(hwnd, true);
         SetFocus(hwnd);
     }
 }
@@ -182,13 +189,16 @@ pub fn reposition() {
 
     let hwnd = window();
     let main = owner();
-    if hwnd.is_null() || main.is_null() {
+    if hwnd.is_null() || main.is_null() || popup_motion::target(hwnd).is_some() {
         return;
     }
     unsafe {
         let requested_scale = state().lock().unwrap().scale();
-        let mut calendar: RECT = zeroed();
-        GetWindowRect(main, &mut calendar);
+        let calendar = popup_motion::target(main).unwrap_or_else(|| {
+            let mut rect = zeroed();
+            GetWindowRect(main, &mut rect);
+            rect
+        });
         let monitor = MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -211,16 +221,26 @@ pub fn reposition() {
                 0
             };
         let (main_x, x, y) = positions(info.rcWork, calendar, width, height);
+        if popup_motion::target(main).is_none() {
+            SetWindowPos(
+                main,
+                null_mut(),
+                main_x,
+                calendar.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         SetWindowPos(
-            main,
+            hwnd,
             null_mut(),
-            main_x,
-            calendar.top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
         set_scroll(SCROLL.load(Ordering::SeqCst));
         InvalidateRect(hwnd, null(), 0);
     }
@@ -310,7 +330,7 @@ unsafe extern "system" fn window_proc(
                 installation_state(),
                 InstallationState::NotInstalled | InstallationState::UpdateAvailable
             );
-            let exiting = offer_install && unsafe { request_install(hwnd) };
+            let exiting = offer_install && unsafe { request_install(main) };
             if exiting {
                 EXITING.store(true, Ordering::SeqCst);
                 unsafe {
@@ -322,7 +342,7 @@ unsafe extern "system" fn window_proc(
             if settings::take_first_run_autostart_failed() {
                 unsafe {
                     show_message(
-                        hwnd,
+                        main,
                         "اجرای همراه ویندوز",
                         "فعال‌کردن اجرای خودکار ناموفق بود. می‌توانید بعداً آن را از بخش «رفتار برنامه» فعال کنید.",
                         MB_OK | MB_ICONWARNING,
@@ -336,12 +356,40 @@ unsafe extern "system" fn window_proc(
                 unsafe {
                     PostMessageW(owner(), WM_DISMISS_POPUPS, 0, 0);
                 }
+            } else {
+                event_toast::raise_visible();
             }
+            0
+        }
+        WM_TIMER if wparam == popup_motion::TIMER => {
+            unsafe {
+                let had_focus = GetForegroundWindow() == hwnd;
+                match popup_motion::tick(hwnd) {
+                    popup_motion::Step::Closed => {
+                        let main = owner();
+                        DestroyWindow(hwnd);
+                        if had_focus
+                            && IsWindowVisible(main) != 0
+                            && IsWindowEnabled(main) != 0
+                            && !popup_motion::is_closing(main)
+                        {
+                            popup_motion::activate(main);
+                        }
+                    }
+                    popup_motion::Step::Opened => reposition(),
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN
+            if popup_motion::is_closing(hwnd) =>
+        {
             0
         }
         WM_LBUTTONUP => {
             let (x, y) = point_from_lparam(lparam);
-            settings_panel::click(hwnd, x, y + SCROLL.load(Ordering::SeqCst));
+            settings_panel::click(x, y + SCROLL.load(Ordering::SeqCst));
             0
         }
         WM_MOUSEWHEEL => {
@@ -378,10 +426,13 @@ unsafe extern "system" fn window_proc(
             close();
             0
         }
-        WM_KEYDOWN if settings_panel::keyboard(hwnd, wparam) => 0,
+        WM_KEYDOWN if settings_panel::keyboard(wparam) => 0,
         WM_NCDESTROY => {
             HWND_VALUE.store(0, Ordering::SeqCst);
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            unsafe {
+                popup_motion::cancel(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -390,6 +441,119 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "checks desktop window motion, focus, and stacking"]
+    fn about_is_draggable_and_modal_while_notifications_stay_on_top() {
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            assert!(register_window_classes(instance));
+            let main = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                wide("STATIC").as_ptr(),
+                wide("GahYar window motion test").as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                120,
+                120,
+                400,
+                500,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!main.is_null());
+            let bounds = |hwnd| {
+                let mut rect = zeroed();
+                assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+                rect
+            };
+            let finish = |hwnd| {
+                std::thread::sleep(std::time::Duration::from_millis(115));
+                SendMessageW(hwnd, WM_TIMER, popup_motion::TIMER, 0);
+            };
+            show(main);
+            let settings = window();
+            let target = popup_motion::target(settings).unwrap();
+            assert_eq!(bounds(settings).left, target.left + 50);
+            assert_eq!(bounds(settings).top, target.top);
+            finish(settings);
+            assert_eq!(bounds(settings).left, target.left);
+            close();
+            assert!(popup_motion::is_closing(settings));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            SendMessageW(settings, WM_TIMER, popup_motion::TIMER, 0);
+            assert!(bounds(settings).left > target.left);
+            assert_eq!(bounds(settings).top, target.top);
+            finish(settings);
+            assert!(!is_open());
+
+            show(main);
+            let settings = window();
+            finish(settings);
+            let title = "GahYar window motion notification";
+            assert!(event_toast::show_reminder(main, title, "test", Vec::new()));
+            let toast = FindWindowW(wide("GahYarEventToast").as_ptr(), wide(title).as_ptr());
+            assert!(!toast.is_null());
+            show_about(main);
+            let about = ABOUT_HWND.load(Ordering::SeqCst) as HWND;
+            assert!(!about.is_null());
+            assert_eq!(IsWindowEnabled(main), 0);
+            assert!(popup_motion::is_closing(settings));
+            finish(about);
+            finish(settings);
+            assert!(!is_open());
+            let about_rect = bounds(about);
+            let x = about_rect.left + 20;
+            let y = about_rect.top + 20;
+            let point = (x as u16 as usize | ((y as u16 as usize) << 16)) as isize;
+            assert_eq!(
+                SendMessageW(about, WM_NCHITTEST, 0, point),
+                HTCAPTION as isize
+            );
+            let mut above = GetWindow(about, GW_HWNDPREV);
+            while !above.is_null() && above != toast {
+                above = GetWindow(above, GW_HWNDPREV);
+            }
+            assert_eq!(above, toast);
+            static SCROLLED: AtomicBool = AtomicBool::new(false);
+            unsafe extern "system" fn check_changelog(_: HWND, _: u32, timer: usize, _: u32) {
+                unsafe {
+                    KillTimer(null_mut(), timer);
+                    let main = FindWindowW(
+                        wide("STATIC").as_ptr(),
+                        wide("GahYar window motion test").as_ptr(),
+                    );
+                    if let Some(changelog) = popup_motion::active_modal(main) {
+                        let mut scroll: SCROLLINFO = zeroed();
+                        scroll.cbSize = size_of::<SCROLLINFO>() as u32;
+                        scroll.fMask = SIF_POS;
+                        SendMessageW(changelog, WM_KEYDOWN, 34, 0);
+                        GetScrollInfo(changelog, SB_VERT, &mut scroll);
+                        SCROLLED.store(scroll.nPos > 0, Ordering::SeqCst);
+                        main_window_proc(main, WM_LBUTTONDOWN, 0, 0);
+                    }
+                }
+            }
+            let timer = SetTimer(null_mut(), 0, 200, Some(check_changelog));
+            assert_ne!(timer, 0);
+            let scale = state().lock().unwrap().scale();
+            let x = scaled(190, scale);
+            let y = scaled(155, scale);
+            SendMessageW(about, WM_LBUTTONUP, 0, (x | (y << 16)) as isize);
+            KillTimer(null_mut(), timer);
+            assert!(SCROLLED.load(Ordering::SeqCst));
+            assert_eq!(popup_motion::active_modal(main), Some(about));
+            main_window_proc(main, WM_LBUTTONDOWN, 0, 0);
+            assert!(popup_motion::is_closing(about));
+            assert_eq!(IsWindowEnabled(main), 0);
+            finish(about);
+            assert_eq!(IsWindow(about), 0);
+            assert_ne!(IsWindowEnabled(main), 0);
+            DestroyWindow(toast);
+            DestroyWindow(main);
+        }
+    }
 
     #[test]
     fn activation_between_owned_windows_stays_inside_the_popup() {

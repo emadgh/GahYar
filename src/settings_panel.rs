@@ -36,6 +36,7 @@ enum Action {
     Hijri,
     Subtitles,
     Events,
+    OfficialEvents,
     TrayContent,
     Digits,
     TrayText,
@@ -44,6 +45,7 @@ enum Action {
     Autostart,
     AutoUpdate,
     NotifyToday,
+    NotificationSource,
     CheckUpdate,
     Install,
     Uninstall,
@@ -189,10 +191,16 @@ fn rows(app: &AppState, page: usize) -> Vec<Row> {
                 Action::Subtitles,
             ),
             toggle(
-                "مناسبت‌ها",
-                "رویدادهای مربوط به روز انتخاب‌شده",
+                "فهرست رویدادها",
+                "نمایش فهرست زیر جدول تقویم",
                 s.show_events,
                 Action::Events,
+            ),
+            toggle(
+                "مناسبت‌های رسمی",
+                "نمایش در تقویم، فهرست و اعلان روز",
+                s.show_official_events,
+                Action::OfficialEvents,
             ),
         ]
         .into_iter()
@@ -265,6 +273,13 @@ fn rows(app: &AppState, page: usize) -> Vec<Row> {
                 s.notify_today,
                 Action::NotifyToday,
             ),
+            choice(
+                "شیوهٔ نمایش اعلان",
+                "اعلان تاریخ، رویدادها و تغییرات نسخه",
+                &["گاه‌یار", "ویندوز"],
+                s.native_notifications as usize,
+                Action::NotificationSource,
+            ),
             toggle(
                 "اجرا همراه ویندوز",
                 "شروع خودکار پس از ورود به ویندوز",
@@ -331,7 +346,7 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
 fn row_top(row: usize) -> i32 {
     106 + row as i32
         * if PAGE.load(Ordering::SeqCst) == 1 {
-            54
+            52
         } else {
             62
         }
@@ -370,7 +385,7 @@ fn focus_regions(app: &AppState) -> Vec<RECT> {
     }
     result
 }
-pub fn keyboard(hwnd: HWND, key: usize) -> bool {
+pub fn keyboard(key: usize) -> bool {
     let regions = focus_regions(&state().lock().unwrap());
     if key == 9 {
         let backwards =
@@ -390,7 +405,6 @@ pub fn keyboard(hwnd: HWND, key: usize) -> bool {
         if let Some(r) = regions.get(FOCUS.load(Ordering::SeqCst) as usize) {
             let scale = settings_window::display_scale();
             click(
-                hwnd,
                 scaled((r.left + r.right) / 2, scale),
                 scaled((r.top + r.bottom) / 2, scale),
             );
@@ -527,7 +541,11 @@ pub unsafe fn paint(hdc: HDC, app: &AppState, p: &Palette, f: &Fonts, scale: u32
         }
         text(
             "تغییرات خودکار ذخیره می‌شوند",
-            rect(24, 558, 520, 584),
+            if page == 1 {
+                rect(24, 574, 520, 598)
+            } else {
+                rect(24, 558, 520, 584)
+            },
             f.tiny,
             p.muted,
             rtl,
@@ -546,7 +564,7 @@ pub unsafe fn paint(hdc: HDC, app: &AppState, p: &Palette, f: &Fonts, scale: u32
         }
     }
 }
-pub fn click(hwnd: HWND, x: i32, y: i32) {
+pub fn click(x: i32, y: i32) {
     let scale = settings_window::display_scale();
     let (x, y) = (unscaled(x, scale), unscaled(y, scale));
     let focus = focus_regions(&state().lock().unwrap())
@@ -579,15 +597,16 @@ pub fn click(hwnd: HWND, x: i32, y: i32) {
             })
     };
     if let Some((action, index)) = hit {
-        apply(hwnd, action, index);
+        apply(action, index);
     }
 }
-fn apply(hwnd: HWND, action: Action, index: usize) {
+fn apply(action: Action, index: usize) {
     let main = settings_window::owner();
     match action {
         Action::Primary | Action::Accent => {
+            settings_window::close();
             color_picker::open(
-                hwnd,
+                main,
                 if matches!(action, Action::Primary) {
                     color_picker::Target::Primary
                 } else {
@@ -620,7 +639,7 @@ fn apply(hwnd: HWND, action: Action, index: usize) {
         Action::Reset => {
             let accepted = unsafe {
                 confirm_action(
-                    hwnd,
+                    main,
                     "بازنشانی تنظیمات",
                     "همهٔ تنظیمات و رنگ‌ها به حالت اولیه بازگردند؟",
                     Some("رنگ‌های سفارشی و انتخاب‌های فعلی بازنشانی می‌شوند."),
@@ -680,6 +699,11 @@ fn apply(hwnd: HWND, action: Action, index: usize) {
             Action::Hijri => app.settings.show_hijri = !app.settings.show_hijri,
             Action::Subtitles => app.settings.show_subtitles = !app.settings.show_subtitles,
             Action::Events => app.settings.show_events = !app.settings.show_events,
+            Action::OfficialEvents => {
+                app.settings.show_official_events = !app.settings.show_official_events;
+                app.event_scroll = 0;
+                app.hovered_cell = None;
+            }
             Action::TrayContent => app.settings.tray_day_icon = index == 1,
             Action::Digits => app.settings.tray_english_digits = index == 1,
             Action::TrayText => app.settings.tray_text_white = index == 0,
@@ -689,12 +713,13 @@ fn apply(hwnd: HWND, action: Action, index: usize) {
                 let next = !app.settings.autostart;
                 if !set_autostart(next) {
                     drop(app);
-                    color_picker::report_error(hwnd, "تغییر اجرای خودکار ممکن نشد.");
+                    color_picker::report_error(main, "تغییر اجرای خودکار ممکن نشد.");
                     return;
                 }
                 app.settings.autostart = next;
             }
             Action::AutoUpdate => app.settings.auto_update = !app.settings.auto_update,
+            Action::NotificationSource => app.settings.native_notifications = index == 1,
             Action::NotifyToday => app.settings.notify_today = !app.settings.notify_today,
             Action::Reset => {
                 let defaults = Settings::default();
@@ -702,7 +727,7 @@ fn apply(hwnd: HWND, action: Action, index: usize) {
                     && !set_autostart(defaults.autostart)
                 {
                     drop(app);
-                    color_picker::report_error(hwnd, "بازگردانی اجرای خودکار ممکن نشد.");
+                    color_picker::report_error(main, "بازگردانی اجرای خودکار ممکن نشد.");
                     return;
                 }
                 app.set_main_calendar(defaults.main_calendar);
@@ -721,7 +746,7 @@ fn apply(hwnd: HWND, action: Action, index: usize) {
         saved
     };
     if let Err(error) = result {
-        color_picker::report_error(hwnd, &format!("ذخیرهٔ تنظیمات ممکن نشد.\n{error}"));
+        color_picker::report_error(main, &format!("ذخیرهٔ تنظیمات ممکن نشد.\n{error}"));
     }
     unsafe {
         resize_main_window(main, true);
@@ -749,10 +774,12 @@ mod preview_tests {
                 ..Settings::default()
             },
             events: EventStore::load(),
+            personal: local_events::Store::default(),
             today_gregorian: Date::new(2026, 9, 7),
             year: 1405,
             month: 6,
             selected_day: Some(16),
+            event_day_chosen: false,
             event_scroll: 0,
             hovered_cell: None,
         }
