@@ -9,6 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const REMINDER_TIMER_ID: usize = 4;
 
+use crate::event_toast::{EventRow, EventSection};
 use crate::local_events::{EventOccurrence, PersonalEvent, ReminderTime};
 
 #[derive(
@@ -250,7 +251,7 @@ fn scan_reminders(hwnd: HWND, startup: bool) {
     let now = ReminderMoment::now();
     let mut delivery = reminder_delivery().lock().unwrap();
     let minute_changed = delivery.last_scan.replace(now) != Some(now);
-    let (native, has_reminders, keys, mut occurrences, mut body, upcoming) = {
+    let (native, has_reminders, keys, mut occurrences, mut body, upcoming, calendar) = {
         let app = crate::state().lock().unwrap();
         // A failed read is not an empty schedule. Preserve the last successful
         // scan day so catch-up can resume after the file is restored.
@@ -313,6 +314,7 @@ fn scan_reminders(hwnd: HWND, startup: bool) {
                 .collect::<Vec<_>>(),
             body,
             upcoming,
+            main,
         )
     };
     unsafe {
@@ -327,7 +329,7 @@ fn scan_reminders(hwnd: HWND, startup: bool) {
     }
     if keys.is_empty() {
         delivery.history.record(now.date, keys);
-        if let Some(notice) = personal_notice(&upcoming) {
+        if let Some(notice) = personal_notice(&upcoming, calendar) {
             queue().lock().unwrap().pending.push_back(notice);
         }
         return;
@@ -340,7 +342,7 @@ fn scan_reminders(hwnd: HWND, startup: bool) {
     } else {
         "یادآوری رویداد شخصی"
     };
-    if let Some(summary) = personal_notice(&upcoming) {
+    if let Some(summary) = personal_notice(&upcoming, calendar) {
         if missed {
             body = format!("یادآوری‌های ازدست‌رفته\n{body}");
         }
@@ -354,6 +356,7 @@ fn scan_reminders(hwnd: HWND, startup: bool) {
         body,
         update: false,
         details: true,
+        sections: personal_sections(&occurrences, calendar),
         events: occurrences,
     };
     let accepted =
@@ -367,7 +370,7 @@ fn scan_reminders(hwnd: HWND, startup: bool) {
             }
             true
         } else {
-            crate::event_toast::show_reminder(hwnd, title, &notice.body, notice.events.clone())
+            show_card(hwnd, &notice)
         };
     if accepted {
         delivery.history.record(now.date, keys);
@@ -383,6 +386,7 @@ struct Notice {
     update: bool,
     details: bool,
     events: Vec<EventOccurrence>,
+    sections: Vec<EventSection>,
 }
 #[derive(Default)]
 struct Queue {
@@ -462,6 +466,7 @@ fn update_notice(
         update: true,
         details: true,
         events: Vec::new(),
+        sections: Vec::new(),
     })
 }
 fn today_notice(app: &crate::AppState) -> Notice {
@@ -487,24 +492,22 @@ fn today_notice(app: &crate::AppState) -> Notice {
         crate::persian_digits(date.year)
     );
     let events = app.official_events(date);
+    let mut titles = Vec::new();
     if app.settings.show_official_events {
-        body.push_str("\nمناسبت‌های تقویم\n");
         if app.is_official_holiday(date) {
-            body.push_str("تعطیل رسمی\n");
+            titles.push("تعطیل رسمی".to_owned());
         }
         if date.year != app.events.source_year {
-            body.push_str("دادهٔ مناسبت‌های این سال در دسترس نیست.");
+            titles.push("دادهٔ مناسبت‌های این سال در دسترس نیست.".to_owned());
         } else if events.is_empty() {
-            body.push_str("برای امروز مناسبتی ثبت نشده است.");
+            titles.push("برای امروز مناسبتی ثبت نشده است.".to_owned());
         } else {
-            body.push_str(
-                &events
-                    .iter()
-                    .map(|e| format!("• {}", e.title))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+            titles.extend(events.iter().map(|event| event.title.clone()));
         }
+    }
+    if !titles.is_empty() {
+        body.push_str("\nمناسبت‌های تقویم\n");
+        body.push_str(&titles.join("\n"));
     }
     Notice {
         title: "تاریخ و مناسبت‌های امروز — گاه‌یار".into(),
@@ -512,6 +515,14 @@ fn today_notice(app: &crate::AppState) -> Notice {
         update: false,
         details: false,
         events: Vec::new(),
+        sections: vec![EventSection {
+            date: app.today_gregorian,
+            calendar: CalendarKind::Jalali,
+            rows: titles
+                .into_iter()
+                .map(|title| EventRow { title, time: None })
+                .collect(),
+        }],
     }
 }
 
@@ -538,7 +549,31 @@ fn today_personal_events(
     entries
 }
 
-fn personal_notice(entries: &[EventOccurrence]) -> Option<Notice> {
+fn personal_sections(
+    entries: &[EventOccurrence],
+    calendar: crate::CalendarKind,
+) -> Vec<EventSection> {
+    let mut sections: Vec<EventSection> = Vec::new();
+    for entry in entries {
+        if sections
+            .last()
+            .is_none_or(|section| section.date != entry.date)
+        {
+            sections.push(EventSection {
+                date: entry.date,
+                calendar,
+                rows: Vec::new(),
+            });
+        }
+        sections.last_mut().unwrap().rows.push(EventRow {
+            title: entry.event.title.clone(),
+            time: entry.event.reminder,
+        });
+    }
+    sections
+}
+
+fn personal_notice(entries: &[EventOccurrence], calendar: crate::CalendarKind) -> Option<Notice> {
     if entries.is_empty() {
         return None;
     }
@@ -557,8 +592,9 @@ fn personal_notice(entries: &[EventOccurrence]) -> Option<Notice> {
         title: "رویدادهای امروز من".into(),
         body,
         update: false,
-        details: false,
-        events: Vec::new(),
+        details: true,
+        events: entries.to_vec(),
+        sections: personal_sections(entries, calendar),
     })
 }
 
@@ -598,7 +634,10 @@ pub fn today_changed(hwnd: HWND) {
         app.settings.notify_today.then(|| {
             (
                 today_notice(&app),
-                personal_notice(&today_personal_events(&app, ReminderMoment::now(), &[])),
+                personal_notice(
+                    &today_personal_events(&app, ReminderMoment::now(), &[]),
+                    app.settings.main_calendar,
+                ),
             )
         })
     };
@@ -653,6 +692,15 @@ fn native_data(hwnd: HWND, notice: &Notice) -> NOTIFYICONDATAW {
     data
 }
 
+fn show_card(hwnd: HWND, notice: &Notice) -> bool {
+    if notice.sections.is_empty() {
+        crate::event_toast::show(hwnd, &notice.title, &notice.body, notice.update)
+    } else {
+        let occurrences = (!notice.events.is_empty()).then(|| notice.events.clone());
+        crate::event_toast::show_events(hwnd, &notice.title, notice.sections.clone(), occurrences)
+    }
+}
+
 pub fn tick(hwnd: HWND) {
     unsafe {
         KillTimer(hwnd, TIMER_ID);
@@ -670,7 +718,7 @@ pub fn tick(hwnd: HWND) {
             let data = native_data(hwnd, notice);
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
         } else {
-            crate::event_toast::show(hwnd, &notice.title, &notice.body, notice.details)
+            show_card(hwnd, notice)
         };
         if !shown {
             q.failures += 1;
@@ -1144,7 +1192,7 @@ mod tests {
             );
             assert!(!hwnd.is_null());
             let notice = Notice { title: "آزمایش اعلان گاه‌یار".into(),
-                body: "این یک اعلان آزمایشی Windows است؛ تاریخ و مناسبت‌های امروز هنگام اجرای برنامه نمایش داده می‌شوند.".into(), update: false, details:false, events:Vec::new() };
+                body: "این یک اعلان آزمایشی Windows است؛ تاریخ و مناسبت‌های امروز هنگام اجرای برنامه نمایش داده می‌شوند.".into(), update: false, details:false, events:Vec::new(), sections:Vec::new() };
             let mut data = native_data(hwnd, &notice);
             data.uFlags = NIF_ICON | NIF_TIP;
             data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_INFORMATION);
@@ -1245,7 +1293,11 @@ mod tests {
         let pending = history.pending(now, app.personal.items());
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1.title, "نوبت گذشته");
-        let summary = personal_notice(&today_personal_events(&app, now, &pending)).unwrap();
+        let summary = personal_notice(
+            &today_personal_events(&app, now, &pending),
+            app.settings.main_calendar,
+        )
+        .unwrap();
         assert!(summary.body.contains("۱۵:۳۰  —  تمرین"));
         assert!(summary.body.contains("• خرید"));
         assert!(!summary.body.contains("نوروز"));

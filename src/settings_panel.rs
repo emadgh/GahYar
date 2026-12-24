@@ -6,18 +6,22 @@ pub const WIDTH: i32 = 740;
 pub const HEIGHT: i32 = 600;
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 static FOCUS: AtomicIsize = AtomicIsize::new(-1);
-const TITLES: [&str; 5] = [
+pub const MANAGEMENT_PAGE: usize = 5;
+const NOTIFICATIONS_PAGE: usize = 4;
+const TITLES: [&str; 6] = [
     "ظاهر برنامه",
     "تقویم و مناسبت‌ها",
     "آیکون کنار ساعت",
     "رفتار برنامه",
+    "اعلان‌ها",
     "مدیریت برنامه",
 ];
-const DESCRIPTIONS: [&str; 5] = [
+const DESCRIPTIONS: [&str; 6] = [
     "رنگ‌ها و اندازه؛ نتیجه را همان لحظه در تقویم ببینید.",
     "تقویم اصلی و اطلاعاتی که کنار آن نمایش داده می‌شوند.",
     "نمایش شماره روز و تاریخ در نوار وظیفهٔ ویندوز.",
     "اجرای برنامه و دریافت نسخه‌های جدید.",
+    "زمان نمایش و ظاهر اعلان‌های گاه‌یار.",
     "نصب، حذف و بازگرداندن تنظیمات برنامه.",
 ];
 
@@ -46,6 +50,9 @@ enum Action {
     AutoUpdate,
     NotifyToday,
     NotificationSource,
+    NotificationLayout,
+    NoticeSeconds,
+    PersonalNoticeSeconds,
     CheckUpdate,
     Install,
     Uninstall,
@@ -268,19 +275,6 @@ fn rows(app: &AppState, page: usize) -> Vec<Row> {
         .collect(),
         3 => vec![
             toggle(
-                "اعلان رویدادهای امروز",
-                "تاریخ و مناسبت‌های امروز هنگام اجرای برنامه",
-                s.notify_today,
-                Action::NotifyToday,
-            ),
-            choice(
-                "شیوهٔ نمایش اعلان",
-                "اعلان تاریخ، رویدادها و تغییرات نسخه",
-                &["گاه‌یار", "ویندوز"],
-                s.native_notifications as usize,
-                Action::NotificationSource,
-            ),
-            toggle(
                 "اجرا همراه ویندوز",
                 "شروع خودکار پس از ورود به ویندوز",
                 s.autostart,
@@ -299,6 +293,64 @@ fn rows(app: &AppState, page: usize) -> Vec<Row> {
                 Action::CheckUpdate,
             ),
         ],
+        NOTIFICATIONS_PAGE => vec![
+            toggle(
+                "اعلان رویدادهای امروز",
+                "تاریخ و مناسبت‌های امروز هنگام اجرای برنامه",
+                s.notify_today,
+                Action::NotifyToday,
+            ),
+            choice(
+                "شیوهٔ نمایش اعلان",
+                "اعلان تاریخ، رویدادها و تغییرات نسخه",
+                &["گاه‌یار", "ویندوز"],
+                s.native_notifications as usize,
+                Action::NotificationSource,
+            ),
+            choice(
+                "چیدمان کارت اعلان",
+                "هماهنگ با پوستهٔ فعال گاه‌یار",
+                &["نواری", "کناری"],
+                s.notification_date_tile as usize,
+                Action::NotificationLayout,
+            ),
+            choice(
+                "مدت اعلان عمومی (ثانیه)",
+                "مناسبت‌ها و تغییرات نسخه",
+                &["۵", "۱۲", "۲۰", "۳۰", "۶۰"],
+                settings::NOTICE_SECONDS
+                    .iter()
+                    .position(|&n| n == s.notice_seconds)
+                    .unwrap_or(1),
+                Action::NoticeSeconds,
+            ),
+            choice(
+                "مدت اعلان شخصی (ثانیه)",
+                "دستی یعنی تا بستن کارت",
+                &["دستی", "۱۲", "۳۰", "۶۰"],
+                settings::PERSONAL_NOTICE_SECONDS
+                    .iter()
+                    .position(|&n| n == s.personal_notice_seconds)
+                    .unwrap_or(0),
+                Action::PersonalNoticeSeconds,
+            ),
+        ]
+        .into_iter()
+        .map(|mut row| {
+            if s.native_notifications
+                && matches!(
+                    row.action,
+                    Action::NotificationLayout
+                        | Action::NoticeSeconds
+                        | Action::PersonalNoticeSeconds
+                )
+            {
+                row.enabled = false;
+                row.detail = "مختص اعلان‌های داخلی گاه‌یار".into();
+            }
+            row
+        })
+        .collect(),
         _ => {
             let installation = installation_state();
             let mut install = button(
@@ -343,6 +395,13 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         bottom,
     }
 }
+fn nav_top(index: usize) -> i32 {
+    if index == MANAGEMENT_PAGE {
+        506
+    } else {
+        94 + index as i32 * 58
+    }
+}
 fn row_top(row: usize) -> i32 {
     106 + row as i32
         * if PAGE.load(Ordering::SeqCst) == 1 {
@@ -364,7 +423,7 @@ fn contains(r: RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 pub fn select_page(page: usize) {
-    PAGE.store(page.min(4), Ordering::SeqCst);
+    PAGE.store(page.min(TITLES.len() - 1), Ordering::SeqCst);
     FOCUS.store(-1, Ordering::SeqCst);
     settings_window::reveal(rect(0, 0, WIDTH, 88));
     settings_window::repaint_all();
@@ -372,8 +431,8 @@ pub fn select_page(page: usize) {
 
 fn focus_regions(app: &AppState) -> Vec<RECT> {
     let mut result = vec![rect(20, 20, 52, 52)];
-    for i in 0..5 {
-        let top = if i == 4 { 506 } else { 94 + i * 58 };
+    for i in 0..TITLES.len() {
+        let top = nav_top(i);
         result.push(rect(558, top, 728, top + 46));
     }
     for (i, r) in rows(app, PAGE.load(Ordering::SeqCst)).iter().enumerate() {
@@ -437,7 +496,7 @@ pub unsafe fn paint(hdc: HDC, app: &AppState, p: &Palette, f: &Fonts, scale: u32
         fill_rect_color(hdc, scaled_rect(rect(546, 0, 547, HEIGHT), scale), p.border);
         text("تنظیمات", rect(568, 20, 718, 64), f.title, p.text, rtl);
         for (i, title) in TITLES.iter().enumerate() {
-            let top = if i == 4 { 506 } else { 94 + i as i32 * 58 };
+            let top = nav_top(i);
             if page == i {
                 boxfill(rect(558, top, 728, top + 46), p.selected);
                 boxfill(rect(725, top + 8, 729, top + 38), p.accent);
@@ -575,8 +634,8 @@ pub fn click(x: i32, y: i32) {
         settings_window::close();
         return;
     }
-    for i in 0..5 {
-        let top = if i == 4 { 506 } else { 94 + i as i32 * 58 };
+    for i in 0..TITLES.len() {
+        let top = nav_top(i);
         if contains(rect(558, top, 728, top + 46), x, y) {
             select_page(i);
             return;
@@ -720,6 +779,11 @@ fn apply(action: Action, index: usize) {
             }
             Action::AutoUpdate => app.settings.auto_update = !app.settings.auto_update,
             Action::NotificationSource => app.settings.native_notifications = index == 1,
+            Action::NotificationLayout => app.settings.notification_date_tile = index == 1,
+            Action::NoticeSeconds => app.settings.notice_seconds = settings::NOTICE_SECONDS[index],
+            Action::PersonalNoticeSeconds => {
+                app.settings.personal_notice_seconds = settings::PERSONAL_NOTICE_SECONDS[index]
+            }
             Action::NotifyToday => app.settings.notify_today = !app.settings.notify_today,
             Action::Reset => {
                 let defaults = Settings::default();
@@ -829,10 +893,10 @@ mod preview_tests {
                 let palette =
                     Palette::from_colors(theme::ThemeColors::from_settings(&app.settings));
                 let fonts = Fonts::create(100);
-                for page in 0..6 {
+                for page in 0..=TITLES.len() {
                     PAGE.store(page, Ordering::SeqCst);
                     fill_rect_color(dc, rect(0, 0, WIDTH, HEIGHT), palette.surface);
-                    if page == 5 {
+                    if page == TITLES.len() {
                         crate::paint_calendar(dc, &app, &palette, &fonts);
                     } else {
                         paint(dc, &app, &palette, &fonts, 100);

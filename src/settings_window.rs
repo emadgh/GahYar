@@ -137,7 +137,7 @@ unsafe extern "system" fn first_run_timer_proc(
 
         show_popup(main);
         show(main);
-        settings_panel::select_page(4);
+        settings_panel::select_page(settings_panel::MANAGEMENT_PAGE);
 
         let hwnd = window();
         if !hwnd.is_null() && IsWindow(hwnd) != 0 {

@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{calendar::weekday_saturday, *};
 use local_events::EventOccurrence;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -18,8 +18,72 @@ const STACK_GAP: i32 = 11;
 const CLASS: &str = "GahYarEventToast";
 const PAGE_TIMER: usize = 1;
 const PAGE_TIMER_INTERVAL: u32 = 100;
-const SHOW_TIME: Duration = Duration::from_millis(6500);
 const TEXT_FLAGS: u32 = DT_RIGHT | DT_RTLREADING | DT_NOPREFIX | DT_WORDBREAK;
+const EVENT_DATE_BOTTOM: i32 = 92;
+const EVENT_TILE_BOTTOM: i32 = 128;
+const EVENT_ROWS_TOP: i32 = EVENT_DATE_BOTTOM + 18;
+const EVENT_ROW_HEIGHT: i32 = 33;
+const TILE_HEADING_SHIFT: i32 = 6;
+const TILE_DATE_TOP: i32 = 48;
+const TILE_DATE_BOTTOM: i32 = 82;
+const TILE_ROWS_TOP: i32 = 96;
+const TILE_ROW_HEIGHT: i32 = 40;
+const TILE_ROW_INSET: i32 = 12;
+const EVENT_BOTTOM_PADDING: i32 = 19;
+const EVENT_FOOTER_HEIGHT: i32 = 43;
+const MAX_EVENT_CARD_HEIGHT: i32 =
+    TILE_ROWS_TOP + TILE_ROW_HEIGHT * 3 + EVENT_BOTTOM_PADDING + EVENT_FOOTER_HEIGHT;
+
+#[derive(Clone, Debug)]
+pub struct EventRow {
+    pub title: String,
+    pub time: Option<local_events::ReminderTime>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EventSection {
+    pub date: Date,
+    pub calendar: CalendarKind,
+    pub rows: Vec<EventRow>,
+}
+
+struct EventPage {
+    date: Date,
+    calendar: CalendarKind,
+    rows: Vec<EventRow>,
+    remaining: usize,
+}
+
+fn event_pages(sections: Vec<EventSection>, personal: bool) -> VecDeque<EventPage> {
+    let mut pages = VecDeque::new();
+    let count: usize = sections.iter().map(|section| section.rows.len()).sum();
+    for section in sections {
+        if personal {
+            let rows: Vec<_> = section.rows.into_iter().take(3).collect();
+            pages.push_back(EventPage {
+                date: section.date,
+                calendar: section.calendar,
+                remaining: count - rows.len(),
+                rows,
+            });
+            break;
+        }
+        // Keep the date visible even when there's no occasion to list.
+        for rows in section
+            .rows
+            .chunks(4)
+            .chain(section.rows.is_empty().then_some(&[][..]))
+        {
+            pages.push_back(EventPage {
+                date: section.date,
+                calendar: section.calendar,
+                rows: rows.to_vec(),
+                remaining: 0,
+            });
+        }
+    }
+    pages
+}
 
 struct PageTimeout {
     remaining: Duration,
@@ -28,9 +92,9 @@ struct PageTimeout {
 }
 
 impl PageTimeout {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, duration: Duration) -> Self {
         Self {
-            remaining: SHOW_TIME,
+            remaining: duration,
             last_tick: now,
             hovered: false,
         }
@@ -48,6 +112,9 @@ impl PageTimeout {
 
 struct Toast {
     pages: VecDeque<String>,
+    events: VecDeque<EventPage>,
+    date_tile: bool,
+    duration: Duration,
     title: String,
     details: Option<String>,
     occurrences: Option<Vec<EventOccurrence>>,
@@ -61,6 +128,7 @@ struct Toast {
     scale: u32,
     owner: HWND,
     fonts: Fonts,
+    tile_font: HFONT,
     palette: Palette,
 }
 
@@ -115,8 +183,241 @@ fn pages(mut text: &str, fits: impl Fn(&str) -> bool) -> VecDeque<String> {
 }
 
 impl Toast {
+    fn event_row_layout(&self) -> (i32, i32, i32) {
+        if self.date_tile {
+            (TILE_ROWS_TOP, TILE_ROW_HEIGHT, TILE_ROW_INSET)
+        } else {
+            (EVENT_ROWS_TOP, EVENT_ROW_HEIGHT, 1)
+        }
+    }
+
+    unsafe fn paint_events(&self, dc: HDC, bounds: RECT, page: &EventPage) {
+        unsafe {
+            let p = &self.palette;
+            let sr = |value| scaled(value, self.scale);
+            let right = bounds.right - sr(18);
+            let left = sr(18);
+            let tile_left = right - sr(86);
+            let content_right = if self.date_tile {
+                tile_left - sr(13)
+            } else {
+                right
+            };
+            let rect = |left, top, right, bottom| RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let write = |text: &str, area, font, color, flags| {
+                draw_text(
+                    dc,
+                    text,
+                    area,
+                    color,
+                    font,
+                    flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                )
+            };
+            let rtl = DT_RIGHT | DT_RTLREADING;
+            let marker = if self.reminder {
+                personal_event_color(p, false)
+            } else {
+                p.accent_label
+            };
+            let date = convert(page.date, CalendarKind::Gregorian, page.calendar);
+            let day = persian_digits(date.day);
+            let month = month_name_fa(page.calendar, date.month);
+            let weekdays = [
+                "شنبه",
+                "یکشنبه",
+                "دوشنبه",
+                "سه‌شنبه",
+                "چهارشنبه",
+                "پنجشنبه",
+                "جمعه",
+            ];
+            let weekday = weekdays[weekday_saturday(page.date).rem_euclid(7) as usize];
+            let date_label = format!("{weekday}، {day} {month} {}", persian_digits(date.year));
+            let heading = if self.reminder {
+                &self.title
+            } else if page.rows.is_empty() {
+                "تاریخ امروز"
+            } else {
+                "مناسبت‌های امروز"
+            };
+
+            write(
+                "×",
+                rect(sr(7), sr(5), sr(40), sr(43)),
+                self.fonts.icon,
+                p.muted,
+                DT_CENTER,
+            );
+            let heading_shift = if self.date_tile {
+                TILE_HEADING_SHIFT
+            } else {
+                0
+            };
+            let icon = rect(
+                content_right - sr(20),
+                sr(15 + heading_shift),
+                content_right,
+                sr(34 + heading_shift),
+            );
+            let icon_top = icon.top - sr(3);
+            draw_round_outline(dc, icon, marker, sr(4), sr(2).max(1));
+            fill_rect_color(
+                dc,
+                rect(icon.left, icon.top + sr(6), icon.right, icon.top + sr(8)),
+                marker,
+            );
+            for x in [icon.left + sr(5), icon.right - sr(7)] {
+                fill_rect_color(dc, rect(x, icon_top, x + sr(2), icon.top + sr(3)), marker);
+            }
+            write(
+                heading,
+                rect(
+                    sr(44),
+                    sr(8 + heading_shift),
+                    icon.left - sr(10),
+                    sr(44 + heading_shift),
+                ),
+                self.fonts.medium,
+                p.text,
+                rtl,
+            );
+            if self.date_tile {
+                let tile = rect(tile_left, icon_top, right, sr(EVENT_TILE_BOTTOM));
+                let tile_center = (tile.top + tile.bottom) / 2;
+                draw_round_fill(
+                    dc,
+                    tile,
+                    if self.reminder {
+                        p.selected
+                    } else {
+                        p.surface_alt
+                    },
+                    sr(11),
+                );
+                write(
+                    &day,
+                    rect(tile_left, tile_center - sr(45), right, tile_center + sr(12)),
+                    if self.tile_font.is_null() {
+                        self.fonts.title
+                    } else {
+                        self.tile_font
+                    },
+                    p.text,
+                    DT_CENTER,
+                );
+                write(
+                    month,
+                    rect(tile_left, tile_center + sr(9), right, tile_center + sr(46)),
+                    self.fonts.medium,
+                    p.text,
+                    DT_CENTER | DT_RTLREADING,
+                );
+                write(
+                    &date_label,
+                    rect(left, sr(TILE_DATE_TOP), content_right, sr(TILE_DATE_BOTTOM)),
+                    self.fonts.title,
+                    p.text,
+                    rtl,
+                );
+            } else {
+                let band = rect(left, sr(49), right, sr(EVENT_DATE_BOTTOM));
+                draw_round_fill(
+                    dc,
+                    band,
+                    if self.reminder {
+                        p.selected
+                    } else {
+                        p.surface_alt
+                    },
+                    sr(9),
+                );
+                write(
+                    &date_label,
+                    rect(left + sr(10), band.top, right - sr(11), band.bottom),
+                    self.fonts.title,
+                    p.text,
+                    rtl,
+                );
+            }
+            let (rows_top, row_height, text_inset) = self.event_row_layout();
+            for (index, row) in page.rows.iter().enumerate() {
+                let top = sr(rows_top + index as i32 * row_height);
+                fill_rect_color(dc, rect(left, top, content_right, top + 1), p.border);
+                let text_left = if let Some(time) = row.time {
+                    let center = top + sr((text_inset + row_height) / 2);
+                    let chip = rect(left, center - sr(11), left + sr(59), center + sr(12));
+                    draw_round_fill(dc, chip, p.selected, sr(8));
+                    write(&time.label(), chip, self.fonts.medium, p.text, DT_CENTER);
+                    chip.right + sr(10)
+                } else {
+                    left
+                };
+                write(
+                    &row.title,
+                    rect(
+                        text_left,
+                        top + sr(text_inset).max(1),
+                        content_right,
+                        top + sr(row_height),
+                    ),
+                    self.fonts.regular,
+                    p.text,
+                    rtl,
+                );
+            }
+            if self.reminder {
+                let footer = rect(left, bounds.bottom - sr(42), right, bounds.bottom - sr(11));
+                draw_round_fill(dc, footer, p.surface_alt, sr(8));
+                let label = if page.remaining > 0 {
+                    format!(
+                        "مشاهدهٔ همهٔ رویدادها  ·  {} مورد دیگر",
+                        persian_digits(page.remaining)
+                    )
+                } else {
+                    "مشاهدهٔ رویدادها".to_owned()
+                };
+                write(
+                    &label,
+                    footer,
+                    self.fonts.small,
+                    p.text,
+                    DT_CENTER | DT_RTLREADING,
+                );
+            }
+        }
+    }
+
     unsafe fn height(&self, hwnd: HWND) -> i32 {
         unsafe {
+            if let Some(page) = self.events.front() {
+                let header_end = if self.date_tile {
+                    EVENT_TILE_BOTTOM
+                } else {
+                    EVENT_DATE_BOTTOM
+                };
+                let (rows_top, row_height, _) = self.event_row_layout();
+                let content_end = if page.rows.is_empty() {
+                    header_end
+                } else {
+                    header_end.max(rows_top + page.rows.len() as i32 * row_height)
+                };
+                return scaled(
+                    content_end
+                        + EVENT_BOTTOM_PADDING
+                        + if self.reminder {
+                            EVENT_FOOTER_HEIGHT
+                        } else {
+                            0
+                        },
+                    self.scale,
+                );
+            }
             let dc = GetDC(hwnd);
             let (_, height) = measure(
                 dc,
@@ -160,6 +461,11 @@ impl Toast {
                 scaled(15, self.scale),
                 if self.reminder { 2 } else { 1 },
             );
+            if let Some(page) = self.events.front() {
+                self.paint_events(dc, bounds, page);
+                EndPaint(hwnd, &ps);
+                return;
+            }
             let sr = |x| scaled(x, self.scale);
             let pad = sr(22);
             draw_text(
@@ -315,8 +621,9 @@ unsafe fn reflow_cards() {
                 popup_motion::open(hwnd, bounds);
                 if toast.reminder {
                     SetTimer(hwnd, PULSE_TIMER, PULSE_INTERVAL, None);
-                } else {
-                    toast.timeout = Some(PageTimeout::new(Instant::now()));
+                }
+                if !toast.duration.is_zero() {
+                    toast.timeout = Some(PageTimeout::new(Instant::now(), toast.duration));
                     SetTimer(hwnd, PAGE_TIMER, PAGE_TIMER_INTERVAL, None);
                 }
             }
@@ -446,7 +753,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 pulse_frame(hwnd, &mut *raw, true);
                 0
             }
-            WM_TIMER if wp == PAGE_TIMER && !(*raw).reminder => {
+            WM_TIMER if wp == PAGE_TIMER => {
                 if !popup_motion::is_closing(hwnd) {
                     let toast = &mut *raw;
                     let now = Instant::now();
@@ -455,14 +762,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .as_mut()
                         .is_some_and(|timer| timer.expired(now, cursor_over(hwnd)))
                     {
-                        if toast.pages.len() <= 1 {
-                            begin_close(hwnd, raw);
-                        } else {
+                        if toast.events.len() > 1 {
+                            toast.events.pop_front();
+                        } else if toast.events.is_empty() && toast.pages.len() > 1 {
                             toast.pages.pop_front();
-                            toast.timeout = Some(PageTimeout::new(now));
-                            reflow_cards();
-                            InvalidateRect(hwnd, null(), 0);
+                        } else {
+                            begin_close(hwnd, raw);
+                            return 0;
                         }
+                        toast.timeout = Some(PageTimeout::new(now, toast.duration));
+                        reflow_cards();
+                        InvalidateRect(hwnd, null(), 0);
                     }
                 }
                 0
@@ -504,6 +814,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let toast = Box::from_raw(raw);
                 toast.fonts.destroy();
+                if !toast.tile_font.is_null() {
+                    DeleteObject(toast.tile_font as HGDIOBJ);
+                }
                 CARDS.with(|stack| stack.borrow_mut().retain(|&window| window != hwnd));
                 reflow_cards();
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -514,11 +827,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 pub fn show(owner: HWND, title: &str, body: &str, update: bool) -> bool {
-    show_card(owner, title, body, update, None)
+    show_card(owner, title, body, update, None, VecDeque::new())
 }
 
+#[cfg(test)]
 pub fn show_reminder(owner: HWND, title: &str, body: &str, events: Vec<EventOccurrence>) -> bool {
-    show_card(owner, title, body, false, Some(events))
+    show_card(owner, title, body, false, Some(events), VecDeque::new())
+}
+
+pub fn show_events(
+    owner: HWND,
+    title: &str,
+    sections: Vec<EventSection>,
+    events: Option<Vec<EventOccurrence>>,
+) -> bool {
+    let pages = event_pages(sections, events.is_some());
+    show_card(owner, title, "", false, events, pages)
 }
 
 fn show_card(
@@ -527,6 +851,7 @@ fn show_card(
     body: &str,
     update: bool,
     occurrences: Option<Vec<EventOccurrence>>,
+    events: VecDeque<EventPage>,
 ) -> bool {
     let reminder = occurrences.is_some();
     unsafe {
@@ -553,14 +878,22 @@ fn show_card(
             return false;
         }
         let work = monitor.rcWork;
-        let (scale, palette) = {
+        let (scale, palette, date_tile, seconds) = {
             let app = state().lock().unwrap();
             (
                 app.scale()
                     .min(((work.right - work.left - 40) * 100 / 460).max(1) as u32)
-                    .min(((work.bottom - work.top - 40) * 100 / 250).max(1) as u32)
+                    .min(
+                        ((work.bottom - work.top - 40) * 100 / MAX_EVENT_CARD_HEIGHT).max(1) as u32,
+                    )
                     .max(1),
                 Palette::from_colors(theme::ThemeColors::from_settings(&app.settings)),
+                app.settings.notification_date_tile,
+                if reminder {
+                    app.settings.personal_notice_seconds
+                } else {
+                    app.settings.notice_seconds
+                },
             )
         };
         let width = scaled(460, scale);
@@ -582,6 +915,11 @@ fn show_card(
             return false;
         }
         let fonts = Fonts::create(scale);
+        let tile_font = if date_tile && !events.is_empty() {
+            create_font(-scaled(40, scale), FW_BOLD as i32, "Vazirmatn")
+        } else {
+            null_mut()
+        };
         let dc = GetDC(hwnd);
         let body_limit = (work.bottom
             - work.top
@@ -601,6 +939,9 @@ fn show_card(
         ReleaseDC(hwnd, dc);
         let toast = Box::new(Toast {
             pages,
+            events,
+            date_tile,
+            duration: Duration::from_secs(u64::from(seconds)),
             title: title.into(),
             details: update.then(|| body.to_owned()),
             occurrences,
@@ -614,6 +955,7 @@ fn show_card(
             scale,
             owner,
             fonts,
+            tile_font,
             palette,
         });
         let raw = Box::into_raw(toast);
@@ -626,6 +968,85 @@ fn show_card(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "opens both notification layouts with the Windows message loop"]
+    fn event_layouts_use_the_selected_theme_and_duration() {
+        use super::*;
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let owner = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!owner.is_null());
+            let title = "GahYar notification layout test";
+            let date = Date::new(2026, 12, 24);
+            let sections = vec![EventSection {
+                calendar: CalendarKind::Jalali,
+                date,
+                rows: vec![EventRow {
+                    title: "جلسهٔ طراحی".into(),
+                    time: local_events::ReminderTime::new(14, 30),
+                }],
+            }];
+            for theme in [Theme::Dark, Theme::Light] {
+                for tile in [false, true] {
+                    {
+                        let mut app = state().lock().unwrap();
+                        app.settings.theme = theme;
+                        app.settings.primary = None;
+                        app.settings.accent = None;
+                        app.settings.notification_date_tile = tile;
+                        app.settings.notice_seconds = 20;
+                        app.settings.personal_notice_seconds = if tile { 30 } else { 0 };
+                    }
+                    for personal in [false, true] {
+                        assert!(show_events(
+                            owner,
+                            title,
+                            sections.clone(),
+                            personal.then(Vec::new)
+                        ));
+                        let window = FindWindowW(wide(CLASS).as_ptr(), wide(title).as_ptr());
+                        assert_ne!(IsWindowVisible(window), 0);
+                        UpdateWindow(window);
+                        let toast = &*(GetWindowLongPtrW(window, GWLP_USERDATA) as *const Toast);
+                        assert_eq!(toast.date_tile, tile);
+                        assert_eq!(toast.palette.surface, Palette::from_theme(theme).surface);
+                        assert_eq!(toast.events[0].rows[0].time.unwrap().label(), "۱۴:۳۰");
+                        assert_eq!(
+                            toast.duration.as_secs(),
+                            if !personal {
+                                20
+                            } else if tile {
+                                30
+                            } else {
+                                0
+                            },
+                        );
+                        assert_eq!(toast.timeout.is_none(), personal && !tile);
+                        if let Some(bounds) = toast.resting {
+                            assert_eq!(bounds.bottom - bounds.top, toast.height(window));
+                            assert!(bounds.top > toast.work.top);
+                        }
+                        DestroyWindow(window);
+                    }
+                }
+            }
+            DestroyWindow(owner);
+        }
+    }
+
     #[test]
     #[ignore = "opens native windows on a Windows desktop"]
     fn native_event_windows_open_and_size_to_content() {
@@ -795,7 +1216,7 @@ mod tests {
     fn hovering_preserves_the_time_left_on_an_announcement() {
         use super::*;
         let start = Instant::now();
-        let mut timer = PageTimeout::new(start);
+        let mut timer = PageTimeout::new(start, Duration::from_millis(6500));
         let seconds = |n| start + Duration::from_secs(n);
         assert!(!timer.expired(seconds(4), false));
         assert!(!timer.expired(seconds(5), true));

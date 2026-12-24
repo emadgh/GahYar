@@ -84,6 +84,9 @@ impl TrayIconStyle {
     }
 }
 
+pub const NOTICE_SECONDS: [u32; 5] = [5, 12, 20, 30, 60];
+pub const PERSONAL_NOTICE_SECONDS: [u32; 4] = [0, 12, 30, 60];
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub theme: Theme,
@@ -100,6 +103,9 @@ pub struct Settings {
     pub show_official_events: bool,
     pub notify_today: bool,
     pub native_notifications: bool,
+    pub notification_date_tile: bool,
+    pub notice_seconds: u32,
+    pub personal_notice_seconds: u32,
     pub show_tray_date: bool,
     pub auto_update: bool,
     pub tray_day_icon: bool,
@@ -127,6 +133,9 @@ impl Default for Settings {
             show_official_events: true,
             notify_today: true,
             native_notifications: false,
+            notification_date_tile: true,
+            notice_seconds: 12,
+            personal_notice_seconds: 0,
             show_tray_date: true,
             auto_update: true,
             tray_day_icon: true,
@@ -205,6 +214,21 @@ impl Settings {
                     "show_official_events" => settings.show_official_events = parse_bool(value),
                     "notify_today" => settings.notify_today = parse_bool(value),
                     "native_notifications" => settings.native_notifications = parse_bool(value),
+                    "notification_date_tile" => settings.notification_date_tile = parse_bool(value),
+                    "notice_seconds" => {
+                        if let Ok(seconds) = value.trim().parse::<u32>()
+                            && NOTICE_SECONDS.contains(&seconds)
+                        {
+                            settings.notice_seconds = seconds;
+                        }
+                    }
+                    "personal_notice_seconds" => {
+                        if let Ok(seconds) = value.trim().parse::<u32>()
+                            && PERSONAL_NOTICE_SECONDS.contains(&seconds)
+                        {
+                            settings.personal_notice_seconds = seconds;
+                        }
+                    }
                     "show_tray_date" => settings.show_tray_date = parse_bool(value),
                     "auto_update" => settings.auto_update = parse_bool(value),
                     "tray_day_icon" => settings.tray_day_icon = parse_bool(value),
@@ -261,7 +285,7 @@ impl Settings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme={}\nprimary={}\naccent={}\nui_scale={}\nmain_calendar={}\ncalendar_rtl={}\nshow_jalali={}\nshow_gregorian={}\nshow_hijri={}\nshow_subtitles={}\nshow_events={}\nshow_official_events={}\nnotify_today={}\nnative_notifications={}\nshow_tray_date={}\nauto_update={}\ntray_day_icon={}\ntray_english_digits={}\ntray_text_white={}\ntray_accent_background={}\ncompact_day={}\nautostart={}\n",
+            "theme={}\nprimary={}\naccent={}\nui_scale={}\nmain_calendar={}\ncalendar_rtl={}\nshow_jalali={}\nshow_gregorian={}\nshow_hijri={}\nshow_subtitles={}\nshow_events={}\nshow_official_events={}\nnotify_today={}\nnative_notifications={}\nnotification_date_tile={}\nnotice_seconds={}\npersonal_notice_seconds={}\nshow_tray_date={}\nauto_update={}\ntray_day_icon={}\ntray_english_digits={}\ntray_text_white={}\ntray_accent_background={}\ncompact_day={}\nautostart={}\n",
             self.theme.key(),
             self.primary.map(crate::theme::hex).unwrap_or_default(),
             self.accent.map(crate::theme::hex).unwrap_or_default(),
@@ -276,6 +300,9 @@ impl Settings {
             self.show_official_events,
             self.notify_today,
             self.native_notifications,
+            self.notification_date_tile,
+            self.notice_seconds,
+            self.personal_notice_seconds,
             self.show_tray_date,
             self.auto_update,
             self.tray_day_icon,
@@ -439,6 +466,28 @@ mod tests {
             assert_eq!(restored.notify_today, value);
             assert_eq!(restored.auto_update, settings.auto_update);
         }
+    }
+
+    #[test]
+    fn notification_layout_and_timing_persist_with_safe_defaults() {
+        let legacy = Settings::from_text("native_notifications=true\n");
+        assert!(legacy.native_notifications);
+        assert!(legacy.notification_date_tile);
+        assert_eq!(legacy.notice_seconds, 12);
+        assert_eq!(legacy.personal_notice_seconds, 0);
+        let custom = Settings {
+            notification_date_tile: false,
+            notice_seconds: 30,
+            personal_notice_seconds: 60,
+            ..Settings::default()
+        };
+        let reloaded = Settings::from_text(&custom.to_text());
+        assert!(!reloaded.notification_date_tile);
+        assert_eq!(reloaded.notice_seconds, 30);
+        assert_eq!(reloaded.personal_notice_seconds, 60);
+        let invalid = Settings::from_text("notice_seconds=0\npersonal_notice_seconds=999\n");
+        assert_eq!(invalid.notice_seconds, 12);
+        assert_eq!(invalid.personal_notice_seconds, 0);
     }
 
     #[test]
